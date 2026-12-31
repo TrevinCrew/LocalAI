@@ -229,7 +229,8 @@ class MainActivity : AppCompatActivity() {
         if (!LocalApiServerService.isRunning && LocalInferenceEngine.isModelLoaded()) {
             LocalInferenceEngine.emergencyKillSync(
                 this,
-                "App closed — unloaded model cleanly to free RAM."
+                "App closed — unloaded model cleanly to free RAM.",
+                recordBanner = false
             )
         }
         uiScope.cancel()
@@ -522,7 +523,11 @@ class MainActivity : AppCompatActivity() {
             if (LocalApiServerService.isRunning) {
                 LocalApiServerService.stop(this)
             }
-            LocalInferenceEngine.emergencyKillSync(this, "Emergency Free RAM triggered by user.")
+            LocalInferenceEngine.emergencyKillSync(
+                this,
+                "Emergency Free RAM triggered by user.",
+                recordBanner = false
+            )
             btnSendPrompt.text = "Run"
             btnSendPrompt.backgroundTintList = ColorStateList.valueOf(
                 ContextCompat.getColor(this, R.color.accent_primary)
@@ -1166,7 +1171,25 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.bg_dark))
                 setOnClickListener { startModelDownload(spec) }
             }
-            btnRow.addView(btnDl, LinearLayout.LayoutParams(0, (36 * dp).toInt(), 1f))
+            btnRow.addView(btnDl, LinearLayout.LayoutParams(0, (36 * dp).toInt(), 1.6f))
+            if (partial > 0L && activeDownloadId == null) {
+                val btnClearPart = Button(this).apply {
+                    text = "Clear"
+                    isAllCaps = false
+                    textSize = 11.5f
+                    backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, R.color.surface_elevated))
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_danger))
+                    setOnClickListener {
+                        LocalModelManager.clearPartialDownload(this@MainActivity, spec)
+                        Toast.makeText(this@MainActivity, "Cleared partial download", Toast.LENGTH_SHORT).show()
+                        refreshModelsTab()
+                    }
+                }
+                btnRow.addView(
+                    btnClearPart,
+                    LinearLayout.LayoutParams(0, (36 * dp).toInt(), 0.7f).apply { marginStart = (6 * dp).toInt() }
+                )
+            }
         } else {
             val btnLoad = Button(this).apply {
                 text = if (isLoaded) "Active in RAM" else "Load Safely"
@@ -1319,9 +1342,10 @@ class MainActivity : AppCompatActivity() {
         downloadCancelled = false
         activeDownloadId = spec.id
         cardDownloadProgress.visibility = View.VISIBLE
+        btnCancelDownload.visibility = View.VISIBLE
         tvDownloadTitle.text = "Downloading: ${spec.title}"
         pbModelDownload.progress = 0
-        tvDownloadDetails.text = "Checking 4 GB storage buffer & connecting..."
+        tvDownloadDetails.text = "Checking 1.5 GB storage buffer & connecting..."
         refreshModelsTab()
 
         downloadJob = uiScope.launch(Dispatchers.IO) {
@@ -1357,8 +1381,11 @@ class MainActivity : AppCompatActivity() {
             } catch (t: Throwable) {
                 withContext(Dispatchers.Main) {
                     activeDownloadId = null
-                    cardDownloadProgress.visibility = View.GONE
-                    Toast.makeText(this@MainActivity, t.message ?: "Download failed", Toast.LENGTH_LONG).show()
+                    val errMsg = t.message ?: "Download failed"
+                    tvDownloadTitle.text = "Download paused / stopped"
+                    btnCancelDownload.visibility = View.GONE
+                    tvDownloadDetails.text = errMsg
+                    Toast.makeText(this@MainActivity, errMsg, Toast.LENGTH_LONG).show()
                     refreshModelsTab()
                 }
             }

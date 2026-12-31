@@ -25,7 +25,7 @@ data class DeviceHealthSnapshot(
     val freeStorageGb: Double get() = freeStorageBytes / (1024.0 * 1024.0 * 1024.0)
 
     fun summaryBadge(): String {
-        val ramStr = String.format("%.1f/%.1fGB free", availRamGb, totalRamGb)
+        val ramStr = String.format("%.1f/%.1fGB avail", availRamGb, totalRamGb)
         val batStr = if (batteryPercent >= 0) "$batteryPercent%${if (isCharging) "⚡" else ""}" else "?"
         return "🛡 $ramStr • $thermalLabel • Bat $batStr"
     }
@@ -37,25 +37,36 @@ data class SafetyVerdict(
 )
 
 /**
- * Multi-layer hardware & OS fail-safe guard for LocalAI.
+ * Calibrated hardware & OS fail-safe guard for LocalAI on Android.
  *
- * Protects the phone from OOM pressure, thermal overheating, low-battery shutdowns,
- * disk exhaustion, and crash loops during local llama.cpp inference.
+ * Tuned for real Android memory behavior (where cached background apps keep
+ * ActivityManager.MemoryInfo.availMem around 2-4 GB until reclaimed on demand)
+ * while still protecting against genuine OOM, critical overheating, 0% battery
+ * shutdowns, disk exhaustion, and crash loops.
  */
 object SystemSafetyGuard {
 
-    // Minimum free system RAM required while llama-server is running before auto-kill triggers
-    const val RUNTIME_KILL_MIN_AVAIL_RAM_BYTES: Long = 1_536L * 1024L * 1024L // 1.5 GiB
+    // Emergency runtime RAM floor: only trips when OS is genuinely starved (< 512 MiB)
+    const val RUNTIME_KILL_MIN_AVAIL_RAM_BYTES: Long = 512L * 1024L * 1024L // 512 MiB
 
-    // Minimum free storage headroom required beyond any model download size
-    const val MIN_STORAGE_HEADROOM_BYTES: Long = 4L * 1024L * 1024L * 1024L // 4.0 GiB
+    // Pre-flight minimum available RAM before starting llama-server
+    const val PREFLIGHT_MIN_AVAIL_RAM_GB: Double = 0.75
 
-    // Minimum battery % (when unplugged) to allow heavy local LLM inference
-    const val MIN_UNPLUGGED_BATTERY_LOAD: Int = 12
-    const val MIN_UNPLUGGED_BATTERY_RUNTIME_KILL: Int = 8
+    // Storage safety buffer kept free beyond any downloaded model file (1.5 GiB)
+    const val MIN_STORAGE_HEADROOM_BYTES: Long = 1_536L * 1024L * 1024L // 1.5 GiB
 
-    // Idle timeout after which llama-server is auto-unloaded to free RAM & stay cool
-    const val IDLE_AUTO_UNLOAD_MS: Long = 10L * 60L * 1000L // 10 minutes
+    // Only block/unload on critically low unplugged battery
+    const val MIN_UNPLUGGED_BATTERY_LOAD: Int = 5
+    const val MIN_UNPLUGGED_BATTERY_RUNTIME_KILL: Int = 4
+
+    // Grace period after llama-server launch while Linux reclaims cached background apps
+    const val STARTUP_GRACE_PERIOD_MS: Long = 20_000L
+
+    // Consecutive 2-second watchdog samples required before triggering an auto-kill
+    const val WATCHDOG_CONSECUTIVE_TRIPS_REQUIRED: Int = 3
+
+    // Idle timeout after which llama-server is auto-unloaded to save RAM & battery
+    const val IDLE_AUTO_UNLOAD_MS: Long = 15L * 60L * 1000L // 15 minutes
 
     private const val PREFS_NAME = "localai_safety_guard"
     private const val KEY_DIRTY_ENGINE = "engine_dirty_running"
@@ -77,7 +88,7 @@ object SystemSafetyGuard {
             PowerManager.THERMAL_STATUS_NONE -> "Cool"
             PowerManager.THERMAL_STATUS_LIGHT -> "Warm"
             PowerManager.THERMAL_STATUS_MODERATE -> "Moderate"
-            PowerManager.THERMAL_STATUS_SEVERE -> "HOT (Severe)"
+            PowerManager.THERMAL_STATUS_SEVERE -> "Warm+"
             PowerManager.THERMAL_STATUS_CRITICAL -> "CRITICAL"
             PowerManager.THERMAL_STATUS_EMERGENCY -> "EMERGENCY"
             PowerManager.THERMAL_STATUS_SHUTDOWN -> "SHUTDOWN"
@@ -113,7 +124,8 @@ object SystemSafetyGuard {
     }
 
     /**
-     * Pre-flight check before launching llama-server for a given GGUF file.
+     * Pre-flight check before launching llama-server.
+     * Allows normal Android cached RAM levels while blocking genuinely unsafe conditions.
      */
     fun checkCanLoadModel(
         health: DeviceHealthSnapshot,
@@ -121,54 +133,49 @@ object SystemSafetyGuard {
         contextSize: Int
     ): SafetyVerdict {
         if (health.isLowMemory) {
-            return SafetyVerdict(false, "Fail-safe blocked load: Android reports LOW MEMORY right now. Close background apps first.")
+            return SafetyVerdict(false, "Fail-safe blocked load: Android reports critical LOW MEMORY. Close heavy apps first.")
         }
 
-        if (health.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
-            return SafetyVerdict(false, "Fail-safe blocked load: Device temperature is ${health.thermalLabel}. Let the phone cool down first.")
+        if (health.thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL) {
+            return SafetyVerdict(false, "Fail-safe blocked load: Device temperature is ${health.thermalLabel}. Let the phone cool briefly.")
         }
 
         if (health.batteryPercent in 0..MIN_UNPLUGGED_BATTERY_LOAD && !health.isCharging) {
             return SafetyVerdict(
                 false,
-                "Fail-safe blocked load: Battery is ${health.batteryPercent}% (unplugged). Plug in or charge above $MIN_UNPLUGGED_BATTERY_LOAD%."
+                "Fail-safe blocked load: Battery is critically low (${health.batteryPercent}%, unplugged). Plug in first."
             )
         }
 
         val modelGb = modelFileBytes / (1024.0 * 1024.0 * 1024.0)
 
-        // Hard total-RAM ceiling so oversized models cannot thrash smaller devices
-        if (modelGb >= 7.2 && health.totalRamGb < 11.5) {
+        // Hard total-RAM ceiling: 14B (~7.5-9 GiB) requires a 12-16 GB class phone
+        if (modelGb >= 7.2 && health.totalRamGb < 11.0) {
             return SafetyVerdict(
                 false,
                 String.format(
-                    "Fail-safe blocked load: %.1f GiB model is too large for %.1f GB total RAM. Use an 8B model instead.",
+                    "Fail-safe blocked load: %.1f GiB 14B model requires 12–16 GB total RAM (device has %.1f GB). Use an 8B model instead.",
                     modelGb, health.totalRamGb
                 )
             )
         }
 
-        // Require enough currently available RAM for safe mmap working set + KV cache + OS headroom
-        val minAvailGb = when {
-            modelGb >= 7.2 -> 3.5 // 14B model
-            modelGb >= 6.0 -> 3.0 // 12B model
-            else -> 2.5           // 8B/9B model
-        }
-        if (health.availRamGb < minAvailGb) {
+        // Only block if system is nearly exhausted right now (< 0.75 GB avail)
+        if (health.availRamBytes > 0L && health.availRamGb < PREFLIGHT_MIN_AVAIL_RAM_GB) {
             return SafetyVerdict(
                 false,
                 String.format(
-                    "Fail-safe blocked load: Only %.1f GB RAM currently free (need %.1f GB free for %.1f GiB model). Close other apps first.",
-                    health.availRamGb, minAvailGb, modelGb
+                    "Fail-safe blocked load: Only %.2f GB RAM free right now (need at least %.2f GB). Close a few apps and retry.",
+                    health.availRamGb, PREFLIGHT_MIN_AVAIL_RAM_GB
                 )
             )
         }
 
-        // Guard against extreme context window on 14B models
-        if (modelGb >= 7.2 && contextSize > 6144) {
+        // Prevent accidental 16K context OOM on a 14B model
+        if (modelGb >= 7.2 && contextSize > 8192) {
             return SafetyVerdict(
                 false,
-                "Fail-safe blocked load: Context $contextSize is too high for a 14B model on 16 GB RAM. Lower context to 4096 in the Engine tab."
+                "Fail-safe blocked load: Context $contextSize is too large for a 14B model. Set Context to 4096 or 6144 in the Engine tab."
             )
         }
 
@@ -176,8 +183,8 @@ object SystemSafetyGuard {
     }
 
     /**
-     * Continuous runtime watchdog check called periodically while llama-server is alive.
-     * Returns a non-null trigger reason if llama-server MUST be killed immediately.
+     * Continuous runtime watchdog check called every 2 seconds while llama-server is running.
+     * Caller debounces this over WATCHDOG_CONSECUTIVE_TRIPS_REQUIRED consecutive checks.
      */
     fun checkRuntimeTripReason(health: DeviceHealthSnapshot): String? {
         if (health.isLowMemory) {
@@ -185,21 +192,22 @@ object SystemSafetyGuard {
         }
         if (health.availRamBytes in 1L until RUNTIME_KILL_MIN_AVAIL_RAM_BYTES) {
             return String.format(
-                "Free RAM dropped to %.2f GB (below 1.5 GB safety floor) — unloaded model automatically.",
+                "Available RAM stayed under 512 MB (%.2f GB) — unloaded model automatically.",
                 health.availRamGb
             )
         }
-        if (health.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
+        if (health.thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL) {
             return "Phone temperature reached ${health.thermalLabel} — unloaded model to prevent overheating."
         }
         if (health.batteryPercent in 0..MIN_UNPLUGGED_BATTERY_RUNTIME_KILL && !health.isCharging) {
-            return "Battery dropped to ${health.batteryPercent}% (unplugged) — unloaded model to prevent phone shutdown."
+            return "Battery dropped to ${health.batteryPercent}% (unplugged) — unloaded model to save power."
         }
         return null
     }
 
     /**
      * Pre-flight storage check before downloading or importing a GGUF file.
+     * Keeps a 1.5 GiB OS safety buffer so phone storage cannot fill to 0 bytes.
      */
     fun checkCanStoreBytes(health: DeviceHealthSnapshot, neededBytes: Long): SafetyVerdict {
         val safeNeed = neededBytes.coerceAtLeast(0L) + MIN_STORAGE_HEADROOM_BYTES
@@ -208,7 +216,7 @@ object SystemSafetyGuard {
             return SafetyVerdict(
                 false,
                 String.format(
-                    "Fail-safe blocked download: Need %.1f GB free storage (includes 4 GB OS safety buffer), only %.1f GB available.",
+                    "Need %.1f GB free storage (model + 1.5 GB OS safety buffer), only %.1f GB available. Free up space or delete unused models.",
                     needGb, health.freeStorageGb
                 )
             )

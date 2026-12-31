@@ -187,6 +187,11 @@ object LocalModelManager {
         return if (part.exists()) part.length() else 0L
     }
 
+    fun clearPartialDownload(context: Context, spec: LocalModelSpec): Boolean {
+        val part = File(modelsDir(context), "${spec.fileName}.part")
+        return if (part.exists()) part.delete() else false
+    }
+
     fun deleteModel(context: Context, file: File): Boolean {
         val part = File(modelsDir(context), "${file.name}.part")
         if (part.exists()) part.delete()
@@ -194,8 +199,8 @@ object LocalModelManager {
     }
 
     /**
-     * Downloads a GGUF file with HTTP Range resume support and strict 4 GiB OS storage
-     * headroom checks before and during the download.
+     * Downloads a GGUF file with HTTP Range resume support and a 1.5 GiB OS storage
+     * headroom guard so disk space cannot run out.
      */
     fun download(
         context: Context,
@@ -217,7 +222,7 @@ object LocalModelManager {
         val part = File(dir, "${spec.fileName}.part")
         var existingBytes = if (part.exists()) part.length() else 0L
 
-        // Pre-flight storage safety check (must leave >= 4 GiB free on phone!)
+        // Pre-flight storage safety check (model remaining + 1.5 GiB OS buffer)
         val estRemaining = (spec.expectedBytes - existingBytes).coerceAtLeast(0L)
         val preHealth = SystemSafetyGuard.readHealth(context, dir)
         val preStorage = SystemSafetyGuard.checkCanStoreBytes(preHealth, estRemaining)
@@ -227,7 +232,7 @@ object LocalModelManager {
 
         val reqBuilder = Request.Builder()
             .url(spec.downloadUrl)
-            .header("User-Agent", "LocalAI-Android/2.1")
+            .header("User-Agent", "LocalAI-Android/2.1.1")
             .get()
         if (existingBytes > 0L) {
             reqBuilder.header("Range", "bytes=$existingBytes-")
@@ -258,17 +263,6 @@ object LocalModelManager {
                 else -> 0L
             }
 
-            // Re-verify exact remaining storage headroom once Content-Length is known
-            if (totalBytes > existingBytes) {
-                val exactCheck = SystemSafetyGuard.checkCanStoreBytes(
-                    SystemSafetyGuard.readHealth(context, dir),
-                    totalBytes - existingBytes
-                )
-                if (!exactCheck.allowed) {
-                    throw IOException(exactCheck.reason)
-                }
-            }
-
             val startedAt = System.currentTimeMillis()
             val startBytes = existingBytes
             var downloaded = existingBytes
@@ -288,14 +282,13 @@ object LocalModelManager {
                         raf.write(buf, 0, read)
                         downloaded += read
 
-                        // Periodic storage headroom check every 100 MiB written
-                        if (downloaded - lastStorageCheckAt >= 100L * 1024L * 1024L) {
+                        // Only abort mid-download if actual free disk drops below 1.5 GiB floor
+                        if (downloaded - lastStorageCheckAt >= 200L * 1024L * 1024L) {
                             lastStorageCheckAt = downloaded
                             val liveHealth = SystemSafetyGuard.readHealth(context, dir)
-                            val rem = (totalBytes - downloaded).coerceAtLeast(0L)
-                            val liveStorage = SystemSafetyGuard.checkCanStoreBytes(liveHealth, rem)
+                            val liveStorage = SystemSafetyGuard.checkCanStoreBytes(liveHealth, 0L)
                             if (!liveStorage.allowed) {
-                                throw IOException(liveStorage.reason)
+                                throw IOException("Paused download: free disk dropped below 1.5 GB OS safety buffer.")
                             }
                         }
 

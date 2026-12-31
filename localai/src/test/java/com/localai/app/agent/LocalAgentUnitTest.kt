@@ -70,50 +70,58 @@ class LocalAgentUnitTest {
     }
 
     @Test
-    fun safetyGuardBlocksUnsafeRamThermalBatteryAndStorage() {
+    fun calibratedSafetyGuardAllowsNormalAndroidStateAndBlocksRealDanger() {
         val gib = 1024L * 1024L * 1024L
-        val healthyPixel16Gb = DeviceHealthSnapshot(
+        val mib = 1024L * 1024L
+
+        // Normal Android 16 GB Pixel with 2.2 GB availMem (rest in OS cache), Warm+ (SEVERE), 10% battery
+        val realisticPixel = DeviceHealthSnapshot(
             totalRamBytes = 16L * gib,
-            availRamBytes = 9L * gib,
+            availRamBytes = (2.2 * gib).toLong(),
             isLowMemory = false,
-            thermalStatus = PowerManager.THERMAL_STATUS_NONE,
-            thermalLabel = "Cool",
-            batteryPercent = 85,
+            thermalStatus = PowerManager.THERMAL_STATUS_SEVERE,
+            thermalLabel = "Warm+",
+            batteryPercent = 10,
             isCharging = false,
-            freeStorageBytes = 64L * gib
+            freeStorageBytes = 12L * gib
         )
-        // Healthy 16 GB Pixel allows 14B (8.4 GiB) at ctx 4096
-        assertTrue(SystemSafetyGuard.checkCanLoadModel(healthyPixel16Gb, 9_000_000_000L, 4096).allowed)
-        assertNull(SystemSafetyGuard.checkRuntimeTripReason(healthyPixel16Gb))
+        // Must NOT false-positive on normal Android cached RAM / warm download / 10% battery
+        assertTrue(SystemSafetyGuard.checkCanLoadModel(realisticPixel, 9_000_000_000L, 4096).allowed)
+        assertNull(SystemSafetyGuard.checkRuntimeTripReason(realisticPixel))
+        // 12 GB free storage easily fits a 9 GB model + 1.5 GB buffer (10.5 GB)
+        assertTrue(SystemSafetyGuard.checkCanStoreBytes(realisticPixel, 9L * gib).allowed)
 
-        // Blocks extreme ctx 8192 on 14B
-        assertFalse(SystemSafetyGuard.checkCanLoadModel(healthyPixel16Gb, 9_000_000_000L, 8192).allowed)
+        // Still blocks genuine danger:
+        // 1. Extreme 16K context on 14B
+        assertFalse(SystemSafetyGuard.checkCanLoadModel(realisticPixel, 9_000_000_000L, 16384).allowed)
 
-        // Blocks 14B on an 8 GB phone
-        val smallPhone = healthyPixel16Gb.copy(totalRamBytes = 8L * gib, availRamBytes = 4L * gib)
+        // 2. 14B on an 8 GB phone
+        val smallPhone = realisticPixel.copy(totalRamBytes = 8L * gib)
         assertFalse(SystemSafetyGuard.checkCanLoadModel(smallPhone, 8_100_000_000L, 4096).allowed)
 
-        // Blocks & runtime-trips when phone is hot (SEVERE)
-        val hotPhone = healthyPixel16Gb.copy(
-            thermalStatus = PowerManager.THERMAL_STATUS_SEVERE,
-            thermalLabel = "HOT (Severe)"
+        // 3. CRITICAL thermal (level 4+)
+        val criticalHot = realisticPixel.copy(
+            thermalStatus = PowerManager.THERMAL_STATUS_CRITICAL,
+            thermalLabel = "CRITICAL"
         )
-        assertFalse(SystemSafetyGuard.checkCanLoadModel(hotPhone, 5_000_000_000L, 4096).allowed)
-        assertNotNull(SystemSafetyGuard.checkRuntimeTripReason(hotPhone))
+        assertFalse(SystemSafetyGuard.checkCanLoadModel(criticalHot, 5_000_000_000L, 4096).allowed)
+        assertNotNull(SystemSafetyGuard.checkRuntimeTripReason(criticalHot))
 
-        // Runtime-trips when free RAM falls below 1.5 GiB
-        val lowRam = healthyPixel16Gb.copy(availRamBytes = 1L * gib)
-        assertNotNull(SystemSafetyGuard.checkRuntimeTripReason(lowRam))
+        // 4. Genuine memory starvation (< 512 MiB avail) or Android lowMemory=true
+        val starvedRam = realisticPixel.copy(availRamBytes = 400L * mib)
+        assertNotNull(SystemSafetyGuard.checkRuntimeTripReason(starvedRam))
+        assertFalse(SystemSafetyGuard.checkCanLoadModel(realisticPixel.copy(isLowMemory = true), 5_000_000_000L, 4096).allowed)
 
-        // Blocks when battery <= 12% unplugged (allows when charging)
-        val lowBatUnplugged = healthyPixel16Gb.copy(batteryPercent = 10, isCharging = false)
-        assertFalse(SystemSafetyGuard.checkCanLoadModel(lowBatUnplugged, 5_000_000_000L, 4096).allowed)
-        assertTrue(SystemSafetyGuard.checkCanLoadModel(lowBatUnplugged.copy(isCharging = true), 5_000_000_000L, 4096).allowed)
+        // 5. Critically low unplugged battery (<= 5% load / <= 4% runtime), allowed when charging
+        val deadBat = realisticPixel.copy(batteryPercent = 4, isCharging = false)
+        assertFalse(SystemSafetyGuard.checkCanLoadModel(deadBat, 5_000_000_000L, 4096).allowed)
+        assertNotNull(SystemSafetyGuard.checkRuntimeTripReason(deadBat))
+        assertTrue(SystemSafetyGuard.checkCanLoadModel(deadBat.copy(isCharging = true), 5_000_000_000L, 4096).allowed)
 
-        // Storage headroom guard enforces 4 GiB OS buffer
-        val tightDisk = healthyPixel16Gb.copy(freeStorageBytes = 8L * gib)
+        // 6. Disk below 1.5 GiB safety buffer
+        val tightDisk = realisticPixel.copy(freeStorageBytes = 6L * gib)
         assertFalse(SystemSafetyGuard.checkCanStoreBytes(tightDisk, 5L * gib).allowed)
-        assertTrue(SystemSafetyGuard.checkCanStoreBytes(tightDisk, 3L * gib).allowed)
+        assertTrue(SystemSafetyGuard.checkCanStoreBytes(tightDisk, 4L * gib).allowed)
     }
 
     @Test

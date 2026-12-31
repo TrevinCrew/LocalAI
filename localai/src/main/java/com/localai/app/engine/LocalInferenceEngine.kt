@@ -134,9 +134,9 @@ object LocalInferenceEngine {
 
     /**
      * Lock-free emergency kill switch called by onTrimMemory, onLowMemory,
-     * the live RAM/thermal watchdog, uncaught exception handler, or the UI Kill button.
+     * the live RAM/thermal watchdog, uncaught exception handler, or the UI Free RAM button.
      */
-    fun emergencyKillSync(context: Context, reason: String) {
+    fun emergencyKillSync(context: Context, reason: String, recordBanner: Boolean = true) {
         appendLog("[FAIL-SAFE] $reason")
         generationCancelled = true
         runCatching { activeCall?.cancel() }
@@ -158,9 +158,13 @@ object LocalInferenceEngine {
         }
         runCatching {
             SystemSafetyGuard.markEngineRunning(context, false)
-            SystemSafetyGuard.recordFailSafeEvent(context, reason)
+            if (recordBanner) {
+                SystemSafetyGuard.recordFailSafeEvent(context, reason)
+            }
         }
-        runCatching { failSafeCallback?.invoke(reason) }
+        if (recordBanner) {
+            runCatching { failSafeCallback?.invoke(reason) }
+        }
     }
 
     suspend fun ensureLoaded(
@@ -176,12 +180,16 @@ object LocalInferenceEngine {
             }
 
             val safeThreads = config.threads.coerceIn(2, 6)
+            val modelGb = file.length() / (1024.0 * 1024.0 * 1024.0)
+            // Auto-cap context to 4096 for 14B models if user left 8192+ selected from an 8B model
+            val effectiveCtx = if (modelGb >= 7.2 && config.contextSize > 6144) 4096 else config.contextSize
+            val effectiveKv = if (modelGb >= 7.2 && config.kvCacheType == "f16") "q4_0" else config.kvCacheType
 
             val existing = serverProcess
             if (existing != null && existing.isAlive &&
                 loadedModelPath == config.modelPath &&
-                loadedCtxSize == config.contextSize &&
-                loadedKvCache == config.kvCacheType &&
+                loadedCtxSize == effectiveCtx &&
+                loadedKvCache == effectiveKv &&
                 loadedThreads == safeThreads &&
                 loadedPort == config.internalLlamaPort &&
                 checkHealth(config.internalLlamaPort) == HealthState.OK
@@ -194,7 +202,7 @@ object LocalInferenceEngine {
 
             // Pre-flight hardware safety check (RAM, thermal, battery)
             val health = SystemSafetyGuard.readHealth(appCtx, file.parentFile)
-            val verdict = SystemSafetyGuard.checkCanLoadModel(health, file.length(), config.contextSize)
+            val verdict = SystemSafetyGuard.checkCanLoadModel(health, file.length(), effectiveCtx)
             if (!verdict.allowed) {
                 appendLog("[FAIL-SAFE] ${verdict.reason}")
                 return@withLock false to verdict.reason
@@ -212,15 +220,15 @@ object LocalInferenceEngine {
                 "--model", file.absolutePath,
                 "--host", "127.0.0.1",
                 "--port", port.toString(),
-                "--ctx-size", config.contextSize.toString(),
+                "--ctx-size", effectiveCtx.toString(),
                 "--threads", safeThreads.toString(),
                 "--threads-batch", safeThreads.toString(),
                 "--parallel", "1",
                 "--batch-size", "256",
                 "--ubatch-size", "128",
                 "--flash-attn", "on",
-                "--cache-type-k", config.kvCacheType,
-                "--cache-type-v", config.kvCacheType,
+                "--cache-type-k", effectiveKv,
+                "--cache-type-v", effectiveKv,
                 "--jinja",
                 "--no-webui"
             )
@@ -228,8 +236,8 @@ object LocalInferenceEngine {
             synchronized(logLock) { recentLogs.clear() }
             appendLog("[LocalAI] Safety check passed (${health.summaryBadge()})")
             appendLog("[LocalAI] Launching llama.cpp b13854 ARM64: ${file.name}")
-            appendLog("[LocalAI] Safe flags: ctx=${config.contextSize} kv=${config.kvCacheType} threads=$safeThreads")
-            onStatus?.invoke("Loading ${file.name} safely (ctx=${config.contextSize}, kv=${config.kvCacheType})...")
+            appendLog("[LocalAI] Safe flags: ctx=$effectiveCtx kv=$effectiveKv threads=$safeThreads")
+            onStatus?.invoke("Loading ${file.name} safely (ctx=$effectiveCtx, kv=$effectiveKv)...")
 
             // Mark dirty before spawning so an OS reboot/OOM triggers Safe Mode next launch
             SystemSafetyGuard.markEngineRunning(appCtx, true)
@@ -283,8 +291,8 @@ object LocalInferenceEngine {
                     when (lastHealth) {
                         HealthState.OK -> {
                             loadedModelPath = config.modelPath
-                            loadedCtxSize = config.contextSize
-                            loadedKvCache = config.kvCacheType
+                            loadedCtxSize = effectiveCtx
+                            loadedKvCache = effectiveKv
                             loadedThreads = safeThreads
                             loadedPort = port
                             lastActivityMs = System.currentTimeMillis()
@@ -311,7 +319,9 @@ object LocalInferenceEngine {
 
     private fun startWatchdogLocked(appCtx: Context, watchedProc: Process) {
         runCatching { watchdogThread?.interrupt() }
+        val startedAt = System.currentTimeMillis()
         val wd = Thread {
+            var consecutiveTrips = 0
             while (!Thread.currentThread().isInterrupted && watchedProc.isAlive && serverProcess === watchedProc) {
                 try {
                     Thread.sleep(2000L)
@@ -320,19 +330,29 @@ object LocalInferenceEngine {
                 }
                 if (serverProcess !== watchedProc || !watchedProc.isAlive) break
 
-                val health = SystemSafetyGuard.readHealth(appCtx)
-                val tripReason = SystemSafetyGuard.checkRuntimeTripReason(health)
-                if (tripReason != null) {
-                    emergencyKillSync(appCtx, tripReason)
-                    break
+                // Allow 20s startup grace period while Linux reclaims cached apps for mmap
+                val uptimeMs = System.currentTimeMillis() - startedAt
+                if (uptimeMs >= SystemSafetyGuard.STARTUP_GRACE_PERIOD_MS) {
+                    val health = SystemSafetyGuard.readHealth(appCtx)
+                    val tripReason = SystemSafetyGuard.checkRuntimeTripReason(health)
+                    if (tripReason != null) {
+                        consecutiveTrips++
+                        if (consecutiveTrips >= SystemSafetyGuard.WATCHDOG_CONSECUTIVE_TRIPS_REQUIRED) {
+                            emergencyKillSync(appCtx, tripReason, recordBanner = true)
+                            break
+                        }
+                    } else {
+                        consecutiveTrips = 0
+                    }
                 }
 
-                // Auto-unload after 10 minutes idle (unless user explicitly enabled Local API Server)
+                // Auto-unload after 15 minutes idle (unless user explicitly enabled Local API Server)
                 val idleMs = System.currentTimeMillis() - lastActivityMs
                 if (idleMs > SystemSafetyGuard.IDLE_AUTO_UNLOAD_MS && !LocalApiServerService.isRunning) {
                     emergencyKillSync(
                         appCtx,
-                        "Auto-unloaded model after 10 min idle to save RAM & battery."
+                        "Auto-unloaded model after 15 min idle to save RAM & battery.",
+                        recordBanner = false
                     )
                     break
                 }
