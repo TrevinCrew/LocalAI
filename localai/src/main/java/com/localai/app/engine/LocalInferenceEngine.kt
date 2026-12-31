@@ -1,6 +1,8 @@
 package com.localai.app.engine
 
 import android.content.Context
+import com.localai.app.safety.SystemSafetyGuard
+import com.localai.app.server.LocalApiServerService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -20,7 +22,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 
 data class ChatMessageDto(
-    val role: String, // "system", "user", "assistant"
+    val role: String,
     val content: String
 )
 
@@ -34,11 +36,13 @@ data class GenerationResult(
 )
 
 /**
- * 100% on-device native llama.cpp inference engine for LocalAI.
- *
- * Launches the bundled ARM64 llama.cpp b13854 `libllama_server.so` executable
- * from `applicationInfo.nativeLibraryDir`, bound strictly to 127.0.0.1.
- * Zero cloud calls, zero Antigravity dependency — every token is generated on-device.
+ * 100% on-device native llama.cpp inference engine with active hardware fail-safes:
+ * - Pre-flight RAM, thermal, and battery check before loading any model.
+ * - Live 2-second watchdog that auto-kills llama-server if free RAM < 1.5 GB,
+ *   Android enters lowMemory, thermal hits SEVERE+, battery <= 8% unplugged,
+ *   or idle > 10 minutes.
+ * - Lock-free emergencyKillSync() hooked into onTrimMemory, onLowMemory,
+ *   uncaught exceptions, and the 1-tap Kill button.
  */
 object LocalInferenceEngine {
 
@@ -48,6 +52,9 @@ object LocalInferenceEngine {
 
     @Volatile
     private var serverProcess: Process? = null
+
+    @Volatile
+    private var watchdogThread: Thread? = null
 
     @Volatile
     private var loadedModelPath: String = ""
@@ -70,6 +77,12 @@ object LocalInferenceEngine {
     @Volatile
     private var generationCancelled: Boolean = false
 
+    @Volatile
+    private var lastActivityMs: Long = System.currentTimeMillis()
+
+    @Volatile
+    private var failSafeCallback: ((String) -> Unit)? = null
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(600, TimeUnit.SECONDS)
@@ -77,6 +90,10 @@ object LocalInferenceEngine {
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    fun setFailSafeListener(listener: ((String) -> Unit)?) {
+        failSafeCallback = listener
+    }
 
     fun currentModelName(): String {
         return if (loadedModelPath.isNotBlank()) File(loadedModelPath).name else "none"
@@ -92,7 +109,7 @@ object LocalInferenceEngine {
         return if (proc != null && proc.isAlive && loadedModelPath.isNotBlank()) {
             "Loaded: ${File(loadedModelPath).name} (ctx=$loadedCtxSize, kv=$loadedKvCache, ${loadedThreads}T)"
         } else {
-            "Not loaded"
+            "Not loaded (0 MB model RAM used)"
         }
     }
 
@@ -115,51 +132,92 @@ object LocalInferenceEngine {
         activeCall = null
     }
 
+    /**
+     * Lock-free emergency kill switch called by onTrimMemory, onLowMemory,
+     * the live RAM/thermal watchdog, uncaught exception handler, or the UI Kill button.
+     */
+    fun emergencyKillSync(context: Context, reason: String) {
+        appendLog("[FAIL-SAFE] $reason")
+        generationCancelled = true
+        runCatching { activeCall?.cancel() }
+        activeCall = null
+
+        val proc = serverProcess
+        serverProcess = null
+        loadedModelPath = ""
+        loadedCtxSize = 0
+        loadedKvCache = ""
+        loadedThreads = 0
+
+        val wd = watchdogThread
+        watchdogThread = null
+        runCatching { wd?.interrupt() }
+
+        if (proc != null) {
+            runCatching { proc.destroyForcibly() }
+        }
+        runCatching {
+            SystemSafetyGuard.markEngineRunning(context, false)
+            SystemSafetyGuard.recordFailSafeEvent(context, reason)
+        }
+        runCatching { failSafeCallback?.invoke(reason) }
+    }
+
     suspend fun ensureLoaded(
         context: Context,
         config: LocalAiConfig,
         onStatus: ((String) -> Unit)? = null
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         lifecycleMutex.withLock {
+            val appCtx = context.applicationContext
             val file = File(config.modelPath)
             if (config.modelPath.isBlank() || !file.exists() || file.length() < 1_000_000L) {
                 return@withLock false to "No .gguf model found. Open the Models tab to download an 8B, 12B, or 14B abliterated model."
             }
+
+            val safeThreads = config.threads.coerceIn(2, 6)
 
             val existing = serverProcess
             if (existing != null && existing.isAlive &&
                 loadedModelPath == config.modelPath &&
                 loadedCtxSize == config.contextSize &&
                 loadedKvCache == config.kvCacheType &&
-                loadedThreads == config.threads &&
+                loadedThreads == safeThreads &&
                 loadedPort == config.internalLlamaPort &&
                 checkHealth(config.internalLlamaPort) == HealthState.OK
             ) {
+                lastActivityMs = System.currentTimeMillis()
                 return@withLock true to "Ready: ${file.name}"
             }
 
-            stopServerLocked()
+            stopServerLocked(appCtx)
 
-            val nativeDir = File(context.applicationInfo.nativeLibraryDir)
+            // Pre-flight hardware safety check (RAM, thermal, battery)
+            val health = SystemSafetyGuard.readHealth(appCtx, file.parentFile)
+            val verdict = SystemSafetyGuard.checkCanLoadModel(health, file.length(), config.contextSize)
+            if (!verdict.allowed) {
+                appendLog("[FAIL-SAFE] ${verdict.reason}")
+                return@withLock false to verdict.reason
+            }
+
+            val nativeDir = File(appCtx.applicationInfo.nativeLibraryDir)
             val serverBin = File(nativeDir, "libllama_server.so")
             if (!serverBin.exists()) {
                 return@withLock false to "Native llama.cpp binary missing in ${nativeDir.absolutePath}. Reinstall APK."
             }
 
             val port = config.internalLlamaPort
-            val threadsBatch = Runtime.getRuntime().availableProcessors().coerceIn(config.threads, 12)
-
             val cmd = mutableListOf(
                 serverBin.absolutePath,
                 "--model", file.absolutePath,
                 "--host", "127.0.0.1",
                 "--port", port.toString(),
                 "--ctx-size", config.contextSize.toString(),
-                "--threads", config.threads.toString(),
-                "--threads-batch", threadsBatch.toString(),
+                "--threads", safeThreads.toString(),
+                "--threads-batch", safeThreads.toString(),
                 "--parallel", "1",
-                "--batch-size", "512",
-                "--ubatch-size", "256",
+                "--batch-size", "256",
+                "--ubatch-size", "128",
                 "--flash-attn", "on",
                 "--cache-type-k", config.kvCacheType,
                 "--cache-type-v", config.kvCacheType,
@@ -168,9 +226,13 @@ object LocalInferenceEngine {
             )
 
             synchronized(logLock) { recentLogs.clear() }
+            appendLog("[LocalAI] Safety check passed (${health.summaryBadge()})")
             appendLog("[LocalAI] Launching llama.cpp b13854 ARM64: ${file.name}")
-            appendLog("[LocalAI] Flags: ctx=${config.contextSize} kv=${config.kvCacheType} threads=${config.threads}/${threadsBatch}")
-            onStatus?.invoke("Loading ${file.name} (ctx=${config.contextSize}, kv=${config.kvCacheType})...")
+            appendLog("[LocalAI] Safe flags: ctx=${config.contextSize} kv=${config.kvCacheType} threads=$safeThreads")
+            onStatus?.invoke("Loading ${file.name} safely (ctx=${config.contextSize}, kv=${config.kvCacheType})...")
+
+            // Mark dirty before spawning so an OS reboot/OOM triggers Safe Mode next launch
+            SystemSafetyGuard.markEngineRunning(appCtx, true)
 
             try {
                 val pb = ProcessBuilder(cmd)
@@ -179,13 +241,14 @@ object LocalInferenceEngine {
                 val env = pb.environment()
                 env["LD_LIBRARY_PATH"] = nativeDir.absolutePath
                 env["GGML_BACKEND_PATH"] = nativeDir.absolutePath
-                env["HOME"] = context.filesDir.absolutePath
-                env["TMPDIR"] = context.cacheDir.absolutePath
+                env["HOME"] = appCtx.filesDir.absolutePath
+                env["TMPDIR"] = appCtx.cacheDir.absolutePath
 
                 val proc = pb.start()
                 serverProcess = proc
+                lastActivityMs = System.currentTimeMillis()
+                startWatchdogLocked(appCtx, proc)
 
-                // Drain stdout/stderr asynchronously into ring buffer
                 Thread {
                     runCatching {
                         BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
@@ -201,18 +264,17 @@ object LocalInferenceEngine {
                     start()
                 }
 
-                // Wait up to 90s for large 14B mmap + KV init
                 val deadline = System.currentTimeMillis() + 90_000L
                 var lastHealth = HealthState.UNREACHABLE
                 while (System.currentTimeMillis() < deadline) {
-                    if (!proc.isAlive) {
+                    if (serverProcess == null || !proc.isAlive) {
                         val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
                         val tail = getRecentLogs().lines().takeLast(6).joinToString(" | ")
-                        stopServerLocked()
+                        stopServerLocked(appCtx)
                         val hint = if (exit == 137 || exit == 9) {
-                            "Out of RAM (Android killed process). Try IQ4_XS quant, KV cache q4_0, or smaller ctx-size (4096)."
+                            "Stopped safely due to RAM limit. Try an 8B model, IQ4_XS quant, KV cache q4_0, or ctx 4096."
                         } else {
-                            "llama-server exited ($exit): $tail"
+                            "llama-server stopped ($exit): $tail"
                         }
                         return@withLock false to hint
                     }
@@ -223,12 +285,13 @@ object LocalInferenceEngine {
                             loadedModelPath = config.modelPath
                             loadedCtxSize = config.contextSize
                             loadedKvCache = config.kvCacheType
-                            loadedThreads = config.threads
+                            loadedThreads = safeThreads
                             loadedPort = port
-                            return@withLock true to "Loaded ${file.name} on-device (llama.cpp ARM64)"
+                            lastActivityMs = System.currentTimeMillis()
+                            return@withLock true to "Loaded ${file.name} safely on-device (llama.cpp ARM64)"
                         }
                         HealthState.LOADING -> {
-                            onStatus?.invoke("Mapping ${file.name} weights into RAM...")
+                            onStatus?.invoke("Mapping ${file.name} into RAM (fail-safe active)...")
                         }
                         HealthState.UNREACHABLE -> {
                             onStatus?.invoke("Starting llama.cpp ARM64 engine...")
@@ -237,18 +300,51 @@ object LocalInferenceEngine {
                     delay(350L)
                 }
 
-                stopServerLocked()
+                stopServerLocked(appCtx)
                 false to "Timed out waiting for ${file.name} to initialize (last state: $lastHealth)."
             } catch (t: Throwable) {
-                stopServerLocked()
+                stopServerLocked(appCtx)
                 false to "Failed to start llama.cpp engine: ${t.message ?: t.javaClass.simpleName}"
             }
         }
     }
 
-    /**
-     * Streams a chat completion from the local llama-server over 127.0.0.1 using SSE.
-     */
+    private fun startWatchdogLocked(appCtx: Context, watchedProc: Process) {
+        runCatching { watchdogThread?.interrupt() }
+        val wd = Thread {
+            while (!Thread.currentThread().isInterrupted && watchedProc.isAlive && serverProcess === watchedProc) {
+                try {
+                    Thread.sleep(2000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (serverProcess !== watchedProc || !watchedProc.isAlive) break
+
+                val health = SystemSafetyGuard.readHealth(appCtx)
+                val tripReason = SystemSafetyGuard.checkRuntimeTripReason(health)
+                if (tripReason != null) {
+                    emergencyKillSync(appCtx, tripReason)
+                    break
+                }
+
+                // Auto-unload after 10 minutes idle (unless user explicitly enabled Local API Server)
+                val idleMs = System.currentTimeMillis() - lastActivityMs
+                if (idleMs > SystemSafetyGuard.IDLE_AUTO_UNLOAD_MS && !LocalApiServerService.isRunning) {
+                    emergencyKillSync(
+                        appCtx,
+                        "Auto-unloaded model after 10 min idle to save RAM & battery."
+                    )
+                    break
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "localai-safety-watchdog"
+            start()
+        }
+        watchdogThread = wd
+    }
+
     suspend fun streamChatCompletion(
         context: Context,
         config: LocalAiConfig,
@@ -266,6 +362,8 @@ object LocalInferenceEngine {
 
         return withContext(Dispatchers.IO) {
             generationCancelled = false
+            lastActivityMs = System.currentTimeMillis()
+
             val msgArray = JSONArray()
             for (m in messages) {
                 msgArray.put(
@@ -285,7 +383,6 @@ object LocalInferenceEngine {
                 .put("stream", true)
                 .put("timings_per_token", true)
 
-            // Disable thinking tags cleanly for fast voice/talking or when toggle is off
             if (!enableThinking) {
                 payload.put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
             }
@@ -326,14 +423,13 @@ object LocalInferenceEngine {
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
                             if (generationCancelled) break
+                            lastActivityMs = System.currentTimeMillis()
                             val raw = line?.trim().orEmpty()
                             if (!raw.startsWith("data:")) continue
                             val data = raw.removePrefix("data:").trim()
                             if (data == "[DONE]" || data.isEmpty()) break
 
                             val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
-
-                            // Optional llama.cpp timings block
                             val timings = obj.optJSONObject("timings")
                             if (timings != null) {
                                 val tps = timings.optDouble("predicted_per_second", 0.0)
@@ -388,13 +484,11 @@ object LocalInferenceEngine {
                 }
             } finally {
                 activeCall = null
+                lastActivityMs = System.currentTimeMillis()
             }
         }
     }
 
-    /**
-     * One-shot non-streaming completion for LocalApiServerService (TapAgent & local apps).
-     */
     suspend fun completeOneShot(
         context: Context,
         config: LocalAiConfig,
@@ -423,14 +517,18 @@ object LocalInferenceEngine {
             .trim()
     }
 
-    suspend fun release() = withContext(Dispatchers.IO) {
+    suspend fun release(context: Context? = null) = withContext(Dispatchers.IO) {
         lifecycleMutex.withLock {
-            stopServerLocked()
+            stopServerLocked(context?.applicationContext)
         }
     }
 
-    private fun stopServerLocked() {
+    private fun stopServerLocked(appCtx: Context?) {
         stopGeneration()
+        val wd = watchdogThread
+        watchdogThread = null
+        runCatching { wd?.interrupt() }
+
         val proc = serverProcess
         serverProcess = null
         loadedModelPath = ""
@@ -444,6 +542,9 @@ object LocalInferenceEngine {
                     proc.destroyForcibly()
                 }
             }
+        }
+        if (appCtx != null) {
+            runCatching { SystemSafetyGuard.markEngineRunning(appCtx, false) }
         }
     }
 

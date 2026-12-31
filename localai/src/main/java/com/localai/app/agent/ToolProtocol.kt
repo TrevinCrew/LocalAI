@@ -15,7 +15,7 @@ object ToolProtocol {
     )
 
     private val fencedToolRegex = Regex(
-        "```(?:tool_call|tool|json)\\s*\\n(\\{[\\s\\S]*?\"name\"\\s*:\\s*\"(?:list_files|read_file|write_file|patch_file|delete_file|search_files|run_shell|preview_app)\"[\\s\\S]*?\\})\\s*```",
+        "```(?:tool_call|tool|json)\\s*\\n(\\{[\\s\\S]*?\"name\"\\s*:\\s*\"(?:list_files|read_file|write_file|patch_file|delete_file|search_files|preview_app)\"[\\s\\S]*?\\})\\s*```",
         setOf(RegexOption.IGNORE_CASE)
     )
 
@@ -31,7 +31,7 @@ object ToolProtocol {
             appendLine("CURRENT FILES:")
             appendLine(fileSummary.ifBlank { "(empty workspace)" })
             appendLine()
-            appendLine("You have local tools to inspect, create, edit, and run code directly on this phone.")
+            appendLine("You have sandboxed local file tools to inspect, create, edit, and preview code directly on this phone.")
             appendLine("To invoke a tool, output a <tool_call> JSON block (you may invoke multiple tools in one turn):")
             appendLine("<tool_call>")
             appendLine("""{"name": "tool_name", "arguments": {...}}""")
@@ -44,8 +44,7 @@ object ToolProtocol {
             appendLine("4. patch_file: {\"path\": \"index.html\", \"find\": \"old\", \"replace\": \"new\"} — replace an exact snippet")
             appendLine("5. delete_file: {\"path\": \"old.js\"} — delete a file")
             appendLine("6. search_files: {\"query\": \"function\"} — search text across workspace files")
-            appendLine("7. run_shell: {\"command\": \"ls -la\"} — run a quick shell command in the workspace folder")
-            appendLine("8. preview_app: {\"path\": \"index.html\"} — signal that the web app is ready for live interactive preview")
+            appendLine("7. preview_app: {\"path\": \"index.html\"} — signal that the web app is ready for live interactive offline preview")
             appendLine()
             appendLine("VIBE CODING GUIDELINES:")
             appendLine("- When the user asks to build an app, game, tool, or page, write complete, self-contained HTML/CSS/JS (with index.html) using write_file so they can tap Preview and run it immediately offline.")
@@ -76,7 +75,6 @@ object ToolProtocol {
         }
 
         if (calls.isEmpty()) {
-            // Fallback: handle unclosed <tool_call> at end of stream
             val openIdx = assistantText.indexOf("<tool_call>", ignoreCase = true)
             if (openIdx >= 0) {
                 val tail = assistantText.substring(openIdx + "<tool_call>".length).trim()
@@ -85,7 +83,6 @@ object ToolProtocol {
         }
 
         if (calls.isEmpty()) {
-            // Fallback: fenced JSON tool blocks emitted by some 8B/12B models
             for (match in fencedToolRegex.findAll(assistantText)) {
                 val raw = match.groupValues[1].trim()
                 parseSingleJsonCall(raw)?.let { calls.add(it) }
@@ -127,17 +124,12 @@ object ToolProtocol {
             }
             obj.has("params") && obj.opt("params") is JSONObject -> obj.getJSONObject("params")
             else -> {
-                // Model put arguments flat at top level alongside "name"
                 JSONObject(obj.toString()).apply { remove("name") }
             }
         }
         return ParsedToolCall(name = name, arguments = args)
     }
 
-    /**
-     * Repairs raw unescaped newlines inside JSON string literals, a frequent quirk
-     * when 8B–14B local models emit multi-line code inside write_file.
-     */
     internal fun repairUnescapedNewlines(json: String): String {
         val sb = StringBuilder(json.length + 32)
         var inString = false

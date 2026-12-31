@@ -11,8 +11,8 @@ android {
         applicationId = "com.localai.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.0"
+        versionCode = 4
+        versionName = "2.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -32,8 +32,8 @@ android {
 
     packaging {
         jniLibs {
-            // Required so Android extracts libllama_server.so and libggml-cpu-*.so
-            // into nativeLibraryDir with executable permissions.
+            // Sets android:extractNativeLibs="true" cleanly during packaging so Android
+            // extracts libllama_server.so and libggml-cpu-*.so into nativeLibraryDir.
             useLegacyPackaging = true
             keepDebugSymbols += listOf("**/*.so")
         }

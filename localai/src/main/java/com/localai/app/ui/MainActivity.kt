@@ -2,7 +2,6 @@ package com.localai.app.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -15,11 +14,15 @@ import android.provider.OpenableColumns
 import android.view.View
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -43,6 +46,7 @@ import com.localai.app.engine.LocalModelManager
 import com.localai.app.engine.LocalModelSpec
 import com.localai.app.engine.LocalSettingsStore
 import com.localai.app.engine.ModelTier
+import com.localai.app.safety.SystemSafetyGuard
 import com.localai.app.server.LocalApiServerService
 import com.localai.app.voice.LocalVoiceController
 import kotlinx.coroutines.CoroutineScope
@@ -52,6 +56,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
@@ -66,6 +71,8 @@ class MainActivity : AppCompatActivity() {
 
     // Header & Bottom Nav
     private lateinit var tvHeaderModelPill: TextView
+    private lateinit var tvSafetyShield: TextView
+    private lateinit var btnHeaderKill: Button
     private lateinit var btnHeaderClear: Button
     private lateinit var tabAgent: View
     private lateinit var tabWorkspace: View
@@ -97,7 +104,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvActiveFilePath: TextView
     private lateinit var btnSaveFile: Button
     private lateinit var etCodeEditor: EditText
-    private lateinit var wvLivePreview: WebView
+    private lateinit var wvPreviewHost: FrameLayout
+    private var wvLivePreview: WebView? = null
     private lateinit var tvPreviewConsole: TextView
 
     // Tab 3: Models
@@ -190,8 +198,8 @@ class MainActivity : AppCompatActivity() {
 
         bindViews()
         setupTimeline()
-        setupWebView()
         setupVoiceController()
+        wireFailSafeHooks()
         loadInitialState()
         wireListeners()
 
@@ -210,13 +218,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        LocalInferenceEngine.setFailSafeListener(null)
         voiceController.release()
+        runCatching {
+            wvLivePreview?.stopLoading()
+            wvLivePreview?.destroy()
+            wvLivePreview = null
+        }
+        // Always unload llama-server cleanly on exit unless Local API Server is intentionally running
+        if (!LocalApiServerService.isRunning && LocalInferenceEngine.isModelLoaded()) {
+            LocalInferenceEngine.emergencyKillSync(
+                this,
+                "App closed — unloaded model cleanly to free RAM."
+            )
+        }
         uiScope.cancel()
         super.onDestroy()
     }
 
     private fun bindViews() {
         tvHeaderModelPill = findViewById(R.id.tvHeaderModelPill)
+        tvSafetyShield = findViewById(R.id.tvSafetyShield)
+        btnHeaderKill = findViewById(R.id.btnHeaderKill)
         btnHeaderClear = findViewById(R.id.btnHeaderClear)
         tabAgent = findViewById(R.id.tabAgent)
         tabWorkspace = findViewById(R.id.tabWorkspace)
@@ -246,7 +269,7 @@ class MainActivity : AppCompatActivity() {
         tvActiveFilePath = findViewById(R.id.tvActiveFilePath)
         btnSaveFile = findViewById(R.id.btnSaveFile)
         etCodeEditor = findViewById(R.id.etCodeEditor)
-        wvLivePreview = findViewById(R.id.wvLivePreview)
+        wvPreviewHost = findViewById(R.id.wvPreviewHost)
         tvPreviewConsole = findViewById(R.id.tvPreviewConsole)
 
         tvRamTelemetry = findViewById(R.id.tvRamTelemetry)
@@ -280,6 +303,53 @@ class MainActivity : AppCompatActivity() {
         btnRegenKey = findViewById(R.id.btnRegenKey)
     }
 
+    private fun wireFailSafeHooks() {
+        // Crash-loop circuit breaker: detect if a previous session died while a model was active
+        val unclean = SystemSafetyGuard.consumeUncleanShutdownFlag(this)
+        val lastFailSafe = SystemSafetyGuard.consumeLastFailSafeEvent(this)
+        if (unclean) {
+            store.applySafeDefaults()
+            timelineAdapter.submitAppend(
+                TimelineEntry(
+                    role = TimelineRole.SYSTEM,
+                    title = "🛡 Safe Mode Recovery Active",
+                    body = "LocalAI detected an unexpected exit during a previous model session. " +
+                        "Engine settings were automatically reset to ultra-safe defaults (ctx 4096, KV q4_0, 4 threads) and nothing was auto-loaded.",
+                    meta = "Crash-Loop Fail-Safe"
+                )
+            )
+        } else if (!lastFailSafe.isNullOrBlank()) {
+            timelineAdapter.submitAppend(
+                TimelineEntry(
+                    role = TimelineRole.SYSTEM,
+                    title = "🛡 Previous Fail-Safe Notice",
+                    body = lastFailSafe,
+                    meta = "Hardware Protection"
+                )
+            )
+        }
+
+        LocalInferenceEngine.setFailSafeListener { reason ->
+            runOnUiThread {
+                btnSendPrompt.text = "Run"
+                btnSendPrompt.backgroundTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(this, R.color.accent_primary)
+                )
+                timelineAdapter.submitAppend(
+                    TimelineEntry(
+                        role = TimelineRole.SYSTEM,
+                        title = "🛡 Hardware Fail-Safe Triggered",
+                        body = reason,
+                        meta = "Phone Protected"
+                    )
+                )
+                rvTimeline.scrollToPosition(timelineAdapter.lastIndex())
+                Toast.makeText(this, "🛡 Fail-safe: $reason", Toast.LENGTH_LONG).show()
+                refreshAllUi()
+            }
+        }
+    }
+
     private fun setupTimeline() {
         timelineAdapter = TimelineAdapter(
             onCopy = { text ->
@@ -298,37 +368,70 @@ class MainActivity : AppCompatActivity() {
         timelineAdapter.submitAppend(
             TimelineEntry(
                 role = TimelineRole.SYSTEM,
-                title = "LocalAI 2.0 • 100% On-Device Vibe Agent",
-                body = "Powered locally by llama.cpp ARM64 (zero cloud, zero Antigravity).\n\n" +
-                    "1. Open the Models tab to download an 8B, 12B, or 14B fully abliterated GGUF model tuned for your 16 GB RAM Pixel.\n" +
-                    "2. Ask Vibe Agent to build apps, games, or scripts right in your local Workspace — then tap Preview to run them offline.\n" +
-                    "3. Tap 🎙 for hands-free local Voice Talk mode.",
-                meta = "llama.cpp b13854"
+                title = "LocalAI 2.1 • Hardened On-Device Vibe Agent",
+                body = "100% local llama.cpp ARM64 engine with active RAM, thermal, battery, storage & crash-loop fail-safes (zero cloud, zero Antigravity, zero shell execution).\n\n" +
+                    "• Open Models tab to download 8B, 12B, or 14B abliterated GGUFs (start with 8B Qwen3 to verify speed, then try 12B / 14B).\n" +
+                    "• Tap red 'Free RAM' in the top bar anytime to instantly kill the local model and reclaim 100% of memory.",
+                meta = "🛡 Fail-Safe Protected"
             )
         )
     }
 
+    /**
+     * Lazy-initialized, network-sealed WebView so Chromium is NEVER started at app launch
+     * and vibe-coded previews cannot make external network requests or escape their folder.
+     */
     @SuppressLint("SetJavaScriptEnabled")
-    private fun setupWebView() {
-        wvLivePreview.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = true
-            allowContentAccess = true
-            databaseEnabled = true
-            mediaPlaybackRequiresUserGesture = false
-            cacheMode = WebSettings.LOAD_NO_CACHE
-        }
-        wvLivePreview.webChromeClient = object : WebChromeClient() {
-            override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
-                val line = "[${msg.messageLevel()}] ${msg.message()} (L${msg.lineNumber()})"
-                runOnUiThread {
-                    val prev = tvPreviewConsole.text.toString().lines().takeLast(6)
-                    tvPreviewConsole.text = (prev + line).joinToString("\n")
+    private fun getOrCreateSealedPreviewWebView(): WebView {
+        wvLivePreview?.let { return it }
+        val wv = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                allowFileAccess = true
+                allowContentAccess = false
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = false
+                mediaPlaybackRequiresUserGesture = false
+                cacheMode = WebSettings.LOAD_NO_CACHE
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                    if (scheme != "file" && scheme != "data" && scheme != "blob" && scheme != "about") {
+                        return WebResourceResponse(
+                            "text/plain",
+                            "utf-8",
+                            ByteArrayInputStream("Blocked external request (offline sandbox)".toByteArray())
+                        )
+                    }
+                    return super.shouldInterceptRequest(view, request)
                 }
-                return true
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
+                    val line = "[${msg.messageLevel()}] ${msg.message()} (L${msg.lineNumber()})"
+                    runOnUiThread {
+                        val prev = tvPreviewConsole.text.toString().lines().takeLast(6)
+                        tvPreviewConsole.text = (prev + line).joinToString("\n")
+                    }
+                    return true
+                }
             }
         }
+        wvPreviewHost.removeAllViews()
+        wvPreviewHost.addView(wv)
+        wvLivePreview = wv
+        return wv
     }
 
     private fun setupVoiceController() {
@@ -405,11 +508,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun wireListeners() {
-        // Bottom Nav
         navAgent.setOnClickListener { switchTab(0) }
         navWorkspace.setOnClickListener { switchTab(1) }
         navModels.setOnClickListener { switchTab(2) }
         navEngine.setOnClickListener { switchTab(3) }
+
+        // 1-Tap Emergency Kill Switch: stops generation, voice, API server, and kills llama-server immediately
+        btnHeaderKill.setOnClickListener {
+            voiceController.stopListening()
+            voiceController.stopSpeaking()
+            orchestrator.stop()
+            activeAgentJob?.cancel()
+            if (LocalApiServerService.isRunning) {
+                LocalApiServerService.stop(this)
+            }
+            LocalInferenceEngine.emergencyKillSync(this, "Emergency Free RAM triggered by user.")
+            btnSendPrompt.text = "Run"
+            btnSendPrompt.backgroundTintList = ColorStateList.valueOf(
+                ContextCompat.getColor(this, R.color.accent_primary)
+            )
+            Toast.makeText(this, "🛡 Killed local engine & freed RAM!", Toast.LENGTH_SHORT).show()
+            refreshAllUi()
+        }
 
         btnHeaderClear.setOnClickListener {
             voiceController.stopSpeaking()
@@ -426,7 +546,6 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Agent Mode Buttons
         btnModeVibe.setOnClickListener { setAgentMode(AgentMode.VIBE_AGENT) }
         btnModeVoice.setOnClickListener { setAgentMode(AgentMode.VOICE_TALK) }
         btnModeChat.setOnClickListener { setAgentMode(AgentMode.DIRECT_CHAT) }
@@ -465,7 +584,6 @@ class MainActivity : AppCompatActivity() {
             sendPrompt(text)
         }
 
-        // Workspace Tab
         btnSwitchProject.setOnClickListener { showProjectPicker() }
         btnNewProject.setOnClickListener { showNewProjectDialog() }
         btnTogglePreview.setOnClickListener {
@@ -487,12 +605,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Models Tab
         btnImportGguf.setOnClickListener { pickGgufLauncher.launch(arrayOf("*/*")) }
         btnCustomUrl.setOnClickListener { showCustomUrlDialog() }
         btnUnloadModel.setOnClickListener {
             uiScope.launch {
-                LocalInferenceEngine.release()
+                LocalInferenceEngine.release(this@MainActivity)
                 Toast.makeText(this@MainActivity, "Unloaded model & freed RAM", Toast.LENGTH_SHORT).show()
                 refreshAllUi()
             }
@@ -500,7 +617,7 @@ class MainActivity : AppCompatActivity() {
         btnViewEngineLogs.setOnClickListener {
             val logs = LocalInferenceEngine.getRecentLogs().ifBlank { "(No llama.cpp logs yet)" }
             AlertDialog.Builder(this)
-                .setTitle("llama.cpp Engine Logs")
+                .setTitle("llama.cpp Engine & Fail-Safe Logs")
                 .setMessage(logs)
                 .setPositiveButton("Close", null)
                 .show()
@@ -514,10 +631,9 @@ class MainActivity : AppCompatActivity() {
             refreshModelsTab()
         }
 
-        // Engine & Server Tab
         btnPickCtx.setOnClickListener {
-            val choices = arrayOf("2048", "4096 (14B Safe)", "6144 (12B Rec)", "8192 (8B Rec)", "16384 (8B Max)")
-            val values = intArrayOf(2048, 4096, 6144, 8192, 16384)
+            val choices = arrayOf("2048 (Ultra-Light)", "4096 (14B Safe)", "6144 (12B Rec)", "8192 (8B Rec)")
+            val values = intArrayOf(2048, 4096, 6144, 8192)
             AlertDialog.Builder(this)
                 .setTitle("Context Window Size")
                 .setItems(choices) { _, idx ->
@@ -528,7 +644,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnPickKv.setOnClickListener {
-            val choices = arrayOf("q4_0 (Lowest RAM — Best for 14B)", "q8_0 (Balanced — Best for 8B/12B)", "f16 (Unquantized KV)")
+            val choices = arrayOf("q4_0 (Lowest RAM — Safest)", "q8_0 (Balanced — 8B/12B)", "f16 (Unquantized KV)")
             val values = arrayOf("q4_0", "q8_0", "f16")
             AlertDialog.Builder(this)
                 .setTitle("KV Cache Quantization")
@@ -540,10 +656,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnPickThreads.setOnClickListener {
-            val choices = arrayOf("4 Threads", "6 Threads (Pixel Rec)", "8 Threads")
-            val values = intArrayOf(4, 6, 8)
+            val choices = arrayOf("2 Threads (Coolest)", "4 Threads (Recommended Safe)", "6 Threads (Max Performance)")
+            val values = intArrayOf(2, 4, 6)
             AlertDialog.Builder(this)
-                .setTitle("CPU Inference Threads")
+                .setTitle("CPU Inference Threads (Capped at 6 for Thermals)")
                 .setItems(choices) { _, idx ->
                     store.save(store.load().copy(threads = values[idx]))
                     refreshEngineTab()
@@ -708,7 +824,7 @@ class MainActivity : AppCompatActivity() {
         btnSendPrompt.backgroundTintList = ColorStateList.valueOf(
             ContextCompat.getColor(this, R.color.status_danger)
         )
-        tvAgentStatus.text = "Running on-device llama.cpp..."
+        tvAgentStatus.text = "Running safely on-device llama.cpp..."
 
         activeAgentJob = uiScope.launch {
             orchestrator.runUserTurn(
@@ -827,8 +943,8 @@ class MainActivity : AppCompatActivity() {
         switchTab(1)
         isPreviewVisible = true
         updateWorkspacePaneMode()
-        tvPreviewConsole.text = "Loaded offline preview: ${html.name}"
-        wvLivePreview.loadUrl("file://${html.absolutePath}")
+        tvPreviewConsole.text = "Loaded offline sandbox preview: ${html.name}"
+        getOrCreateSealedPreviewWebView().loadUrl("file://${html.absolutePath}")
     }
 
     private fun updateWorkspacePaneMode() {
@@ -836,11 +952,12 @@ class MainActivity : AppCompatActivity() {
         paneWebPreview.visibility = if (isPreviewVisible) View.VISIBLE else View.GONE
         btnTogglePreview.text = if (isPreviewVisible) "✎ Code" else "▶ Preview"
         if (isPreviewVisible) {
+            val wv = getOrCreateSealedPreviewWebView()
             val html = workspaceManager.findPreviewHtml(store.load().activeWorkspace)
             if (html != null) {
-                wvLivePreview.loadUrl("file://${html.absolutePath}")
+                wv.loadUrl("file://${html.absolutePath}")
             } else {
-                wvLivePreview.loadDataWithBaseURL(
+                wv.loadDataWithBaseURL(
                     null,
                     "<html><body style='background:#090D16;color:#94A3B8;font-family:sans-serif;padding:24px;'>" +
                         "<h3>No index.html yet</h3><p>Ask Vibe Agent in the Agent tab to build an HTML/JS app in this workspace!</p></body></html>",
@@ -940,19 +1057,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshModelsTab() {
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val mi = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(mi)
-        val totalGb = mi.totalMem / (1024.0 * 1024.0 * 1024.0)
-        val availGb = mi.availMem / (1024.0 * 1024.0 * 1024.0)
+        val health = SystemSafetyGuard.readHealth(this, LocalModelManager.modelsDir(this))
         val maxTierAdvice = when {
-            totalGb >= 14.0 -> "16 GB class — fits 8B, 12B, and 14B (IQ4_XS / Q4_K_M + q4_0 KV)"
-            totalGb >= 10.5 -> "12 GB class — best with 8B or 12B (Q4_K_M)"
+            health.totalRamGb >= 14.0 -> "16 GB class — fits 8B, 12B, and 14B (with active RAM/thermal fail-safe)"
+            health.totalRamGb >= 10.5 -> "12 GB class — best with 8B or 12B"
             else -> "Best with 8B (Q4_K_M)"
         }
         tvRamTelemetry.text = String.format(
-            "Device RAM: %.1f GB total • %.1f GB free right now\nFit: %s",
-            totalGb, availGb, maxTierAdvice
+            "RAM: %.1f / %.1f GB free • Storage: %.1f GB free • Temp: %s\nFit: %s",
+            health.availRamGb, health.totalRamGb, health.freeStorageGb, health.thermalLabel, maxTierAdvice
         )
         tvActiveModelSummary.text = "Engine: ${LocalInferenceEngine.currentStatus()}"
 
@@ -976,7 +1089,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Show any custom / imported GGUF files not in the catalog
         val catalogFiles = LocalModelManager.CATALOG.map { it.fileName.lowercase() }.toSet()
         val extras = LocalModelManager.listDownloadedModels(this)
             .filter { it.name.lowercase() !in catalogFiles }
@@ -1057,7 +1169,7 @@ class MainActivity : AppCompatActivity() {
             btnRow.addView(btnDl, LinearLayout.LayoutParams(0, (36 * dp).toInt(), 1f))
         } else {
             val btnLoad = Button(this).apply {
-                text = if (isLoaded) "Active in RAM" else "Load into RAM"
+                text = if (isLoaded) "Active in RAM" else "Load Safely"
                 isAllCaps = false
                 textSize = 11.5f
                 backgroundTintList = ColorStateList.valueOf(
@@ -1094,7 +1206,7 @@ class MainActivity : AppCompatActivity() {
                         .setMessage("Frees ${LocalModelManager.formatBytes(file.length())} of storage.")
                         .setPositiveButton("Delete") { _, _ ->
                             uiScope.launch {
-                                if (isSelected) LocalInferenceEngine.release()
+                                if (isSelected) LocalInferenceEngine.release(this@MainActivity)
                                 LocalModelManager.deleteModel(this@MainActivity, file)
                                 if (isSelected) store.save(store.load().copy(modelPath = ""))
                                 refreshAllUi()
@@ -1145,7 +1257,7 @@ class MainActivity : AppCompatActivity() {
         }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val btnLoad = Button(this).apply {
-            text = if (isLoaded) "Active" else "Load"
+            text = if (isLoaded) "Active" else "Load Safely"
             isAllCaps = false
             textSize = 11.5f
             backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, R.color.accent_primary))
@@ -1164,7 +1276,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_danger))
             setOnClickListener {
                 uiScope.launch {
-                    if (isSelected) LocalInferenceEngine.release()
+                    if (isSelected) LocalInferenceEngine.release(this@MainActivity)
                     LocalModelManager.deleteModel(this@MainActivity, file)
                     if (isSelected) store.save(store.load().copy(modelPath = ""))
                     refreshAllUi()
@@ -1185,12 +1297,12 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Download Custom Abliterated GGUF URL")
-            .setMessage("Paste any direct HuggingFace .gguf resolve/main URL:")
+            .setMessage("Paste any direct HTTPS HuggingFace .gguf resolve/main URL:")
             .setView(input)
             .setPositiveButton("Download") { _, _ ->
                 val url = input.text.toString().trim()
-                if (!url.startsWith("http")) {
-                    Toast.makeText(this, "Enter a valid http(s) URL", Toast.LENGTH_SHORT).show()
+                if (!url.startsWith("https://", ignoreCase = true)) {
+                    Toast.makeText(this, "Only HTTPS URLs are permitted for safety.", Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
                 startModelDownload(LocalModelManager.buildCustomSpec(url))
@@ -1209,7 +1321,7 @@ class MainActivity : AppCompatActivity() {
         cardDownloadProgress.visibility = View.VISIBLE
         tvDownloadTitle.text = "Downloading: ${spec.title}"
         pbModelDownload.progress = 0
-        tvDownloadDetails.text = "Connecting to HuggingFace (resumable HTTP Range)..."
+        tvDownloadDetails.text = "Checking 4 GB storage buffer & connecting..."
         refreshModelsTab()
 
         downloadJob = uiScope.launch(Dispatchers.IO) {
@@ -1239,9 +1351,8 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     activeDownloadId = null
                     cardDownloadProgress.visibility = View.GONE
-                    Toast.makeText(this@MainActivity, "✓ Downloaded ${spec.title}! Loading into RAM...", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "✓ Downloaded ${spec.title}! Tap 'Load Safely' when ready.", Toast.LENGTH_LONG).show()
                     refreshAllUi()
-                    loadModelIntoEngine(updated)
                 }
             } catch (t: Throwable) {
                 withContext(Dispatchers.Main) {
@@ -1255,8 +1366,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadModelIntoEngine(cfg: LocalAiConfig) {
-        tvHeaderModelPill.text = "Loading ${File(cfg.modelPath).name} into RAM..."
-        tvAgentStatus.text = "Mapping GGUF weights into RAM via llama.cpp..."
+        tvHeaderModelPill.text = "Running hardware safety checks..."
+        tvAgentStatus.text = "Verifying RAM, temperature & battery before loading..."
         uiScope.launch {
             val (ok, msg) = LocalInferenceEngine.ensureLoaded(this@MainActivity, cfg) { status ->
                 runOnUiThread {
@@ -1265,7 +1376,7 @@ class MainActivity : AppCompatActivity() {
                     tvAgentStatus.text = status
                 }
             }
-            Toast.makeText(this@MainActivity, if (ok) "✓ $msg" else "✗ $msg", Toast.LENGTH_LONG).show()
+            Toast.makeText(this@MainActivity, if (ok) "✓ $msg" else "🛡 $msg", Toast.LENGTH_LONG).show()
             refreshAllUi()
         }
     }
@@ -1301,11 +1412,25 @@ class MainActivity : AppCompatActivity() {
         val activeName = if (LocalInferenceEngine.isModelLoaded()) {
             "● ${LocalInferenceEngine.currentModelName()} (ctx ${cfg.contextSize} / ${cfg.kvCacheType})"
         } else if (cfg.modelPath.isNotBlank() && File(cfg.modelPath).exists()) {
-            "○ Ready to load: ${File(cfg.modelPath).name}"
+            "○ Ready (unloaded): ${File(cfg.modelPath).name}"
         } else {
             "No model yet — open Models tab (8B / 12B / 14B)"
         }
         tvHeaderModelPill.text = activeName
+
+        val health = SystemSafetyGuard.readHealth(this)
+        tvSafetyShield.text = health.summaryBadge()
+        tvSafetyShield.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (SystemSafetyGuard.checkRuntimeTripReason(health) != null) {
+                    R.color.status_danger
+                } else {
+                    R.color.accent_primary
+                }
+            )
+        )
+
         refreshModeButtons(cfg.agentMode)
         updateAgentStatusIdle()
         updatePreviewButtonVisibility()
@@ -1314,7 +1439,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateAgentStatusIdle() {
         val cfg = store.load()
         val filesCount = workspaceManager.listFiles(cfg.activeWorkspace).size
-        tvAgentStatus.text = "Workspace: ${cfg.activeWorkspace} ($filesCount files) • ${cfg.agentMode.label} • 100% On-Device"
+        tvAgentStatus.text = "Workspace: ${cfg.activeWorkspace} ($filesCount files) • ${cfg.agentMode.label} • 🛡 Protected"
     }
 
     private fun updatePreviewButtonVisibility() {

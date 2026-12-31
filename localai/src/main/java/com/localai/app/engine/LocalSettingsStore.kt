@@ -14,9 +14,9 @@ data class LocalAiConfig(
     val serverPort: Int = 8080,
     val internalLlamaPort: Int = 18081,
     val localApiKey: String = "",
-    val contextSize: Int = 8192,
-    val threads: Int = 6,
-    val kvCacheType: String = "q8_0", // f16, q8_0, q4_0
+    val contextSize: Int = 4096,
+    val threads: Int = 4,
+    val kvCacheType: String = "q4_0", // q4_0 (safest RAM), q8_0, f16
     val temperature: Float = 0.7f,
     val maxTokens: Int = 2048,
     val enableThinking: Boolean = true,
@@ -42,7 +42,6 @@ class LocalSettingsStore(context: Context) {
     fun load(): LocalAiConfig {
         var key = prefs.getString("localApiKey", "") ?: ""
         if (key.isBlank()) {
-            // Preserve existing TapAgent local API key if upgrading from v1.x
             key = legacyPrefs.getString("localApiKey", "") ?: ""
         }
         if (key.isBlank()) {
@@ -53,18 +52,17 @@ class LocalSettingsStore(context: Context) {
         val modeName = prefs.getString("agentMode", AgentMode.VIBE_AGENT.name) ?: AgentMode.VIBE_AGENT.name
         val parsedMode = runCatching { AgentMode.valueOf(modeName) }.getOrDefault(AgentMode.VIBE_AGENT)
 
-        val defaultThreads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(4, 6)
-
         return LocalAiConfig(
             modelPath = prefs.getString("modelPath", "") ?: "",
             serverPort = prefs.getInt("serverPort", 8080).coerceIn(1024, 65535),
             internalLlamaPort = prefs.getInt("internalLlamaPort", 18081).coerceIn(1024, 65535),
             localApiKey = key,
-            contextSize = prefs.getInt("contextSize", 8192).coerceIn(1024, 32768),
-            threads = prefs.getInt("threads", defaultThreads).coerceIn(1, 12),
-            kvCacheType = prefs.getString("kvCacheType", "q8_0") ?: "q8_0",
+            contextSize = prefs.getInt("contextSize", 4096).coerceIn(1024, 16384),
+            // Safe cool thermal cap: 2..6 threads
+            threads = prefs.getInt("threads", 4).coerceIn(2, 6),
+            kvCacheType = prefs.getString("kvCacheType", "q4_0") ?: "q4_0",
             temperature = prefs.getFloat("temperature", 0.7f).coerceIn(0.0f, 1.5f),
-            maxTokens = prefs.getInt("maxTokens", 2048).coerceIn(128, 8192),
+            maxTokens = prefs.getInt("maxTokens", 2048).coerceIn(128, 4096),
             enableThinking = prefs.getBoolean("enableThinking", true),
             autoSpeakReplies = prefs.getBoolean("autoSpeakReplies", false),
             handsFreeLoop = prefs.getBoolean("handsFreeLoop", false),
@@ -82,11 +80,11 @@ class LocalSettingsStore(context: Context) {
             .putInt("serverPort", config.serverPort.coerceIn(1024, 65535))
             .putInt("internalLlamaPort", config.internalLlamaPort.coerceIn(1024, 65535))
             .putString("localApiKey", config.localApiKey.trim())
-            .putInt("contextSize", config.contextSize.coerceIn(1024, 32768))
-            .putInt("threads", config.threads.coerceIn(1, 12))
+            .putInt("contextSize", config.contextSize.coerceIn(1024, 16384))
+            .putInt("threads", config.threads.coerceIn(2, 6))
             .putString("kvCacheType", config.kvCacheType)
             .putFloat("temperature", config.temperature.coerceIn(0.0f, 1.5f))
-            .putInt("maxTokens", config.maxTokens.coerceIn(128, 8192))
+            .putInt("maxTokens", config.maxTokens.coerceIn(128, 4096))
             .putBoolean("enableThinking", config.enableThinking)
             .putBoolean("autoSpeakReplies", config.autoSpeakReplies)
             .putBoolean("handsFreeLoop", config.handsFreeLoop)
@@ -95,6 +93,16 @@ class LocalSettingsStore(context: Context) {
             .putString("agentMode", config.agentMode.name)
             .putString("systemPrompt", config.systemPrompt.trim())
             .apply()
+    }
+
+    fun applySafeDefaults(): LocalAiConfig {
+        val safe = load().copy(
+            contextSize = 4096,
+            threads = 4,
+            kvCacheType = "q4_0"
+        )
+        save(safe)
+        return safe
     }
 
     fun regenerateKey(): String {

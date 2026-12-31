@@ -37,7 +37,7 @@ interface AgentListener {
 
 /**
  * Autonomous on-device Antigravity-style vibe-coding & talking agent orchestrator.
- * Runs multi-step tool loops directly against LocalInferenceEngine (llama.cpp on 127.0.0.1).
+ * Uses strictly sandboxed file tools (no shell execution) directly against LocalInferenceEngine.
  */
 class VibeAgentOrchestrator(
     private val context: Context,
@@ -65,12 +65,11 @@ class VibeAgentOrchestrator(
         cancelled = false
         conversationHistory.add(ChatMessageDto("user", userText))
 
-        // Trim older history so context stays snappy on 8B/12B/14B models
-        while (conversationHistory.size > 24) {
+        while (conversationHistory.size > 20) {
             conversationHistory.removeAt(0)
         }
 
-        val maxSteps = if (config.agentMode == AgentMode.VIBE_AGENT) 8 else 1
+        val maxSteps = if (config.agentMode == AgentMode.VIBE_AGENT) 6 else 1
         var previewTriggered = false
 
         for (step in 1..maxSteps) {
@@ -130,7 +129,6 @@ class VibeAgentOrchestrator(
 
                 listener.onAssistantDraftUpdated(draftId, visible, combinedReasoning, tps)
 
-                // Sentence-by-sentence streaming TTS for low-latency talking mode
                 if (shouldSpeakStream && !visible.contains("<tool_call", ignoreCase = true)) {
                     spokenCursor.clear()
                     spokenCursor.append(cleanForSpeech(visible))
@@ -149,9 +147,9 @@ class VibeAgentOrchestrator(
             if (!result.ok) {
                 listener.onAssistantDraftFinished(
                     entryId = draftId,
-                    finalText = "[Local Engine Error] ${result.error ?: "Unknown error"}",
+                    finalText = "[Safety / Engine Notice] ${result.error ?: "Unknown error"}",
                     reasoningText = "",
-                    meta = "Error",
+                    meta = "Stopped safely",
                     showPreview = false
                 )
                 return@withContext
@@ -197,7 +195,6 @@ class VibeAgentOrchestrator(
                     showPreview = previewTriggered || (config.agentMode == AgentMode.VIBE_AGENT && hasHtml)
                 )
 
-                // Flush any remaining unspoken speech text
                 if (shouldSpeakStream) {
                     val cleanAll = cleanForSpeech(displayProse)
                     if (spokenIndex < cleanAll.length) {
@@ -208,7 +205,6 @@ class VibeAgentOrchestrator(
                 return@withContext
             }
 
-            // Record assistant tool-call turn & finish prose bubble
             conversationHistory.add(ChatMessageDto("assistant", strippedContent))
             listener.onAssistantDraftFinished(
                 entryId = draftId,
@@ -219,7 +215,7 @@ class VibeAgentOrchestrator(
             )
 
             val toolResultsBuilder = StringBuilder()
-            for (call in toolCalls) {
+            for (call in toolCalls.take(8)) {
                 if (cancelled) break
                 val (summaryTitle, outputText, didModifyWorkspace, didTriggerPreview) =
                     executeTool(config.activeWorkspace, call)
@@ -232,7 +228,7 @@ class VibeAgentOrchestrator(
                         role = TimelineRole.TOOL,
                         title = summaryTitle,
                         body = outputText.take(1200),
-                        meta = "On-device tool • ${config.activeWorkspace}",
+                        meta = "Sandboxed file tool • ${config.activeWorkspace}",
                         hasPreviewAction = didTriggerPreview
                     )
                 )
@@ -306,12 +302,6 @@ class VibeAgentOrchestrator(
                     ToolOutcome("search_files \"$query\"", out, false, false)
                 }
 
-                "run_shell" -> {
-                    val cmd = args.optString("command")
-                    val out = workspaceManager.runLocalShell(workspaceName, cmd)
-                    ToolOutcome("run_shell: ${cmd.take(48)}", out, true, false)
-                }
-
                 "preview_app" -> {
                     val path = args.optString("path", "index.html")
                     val f = workspaceManager.findPreviewHtml(workspaceName)
@@ -323,7 +313,7 @@ class VibeAgentOrchestrator(
                     ToolOutcome("preview_app $path", out, false, f != null)
                 }
 
-                else -> ToolOutcome("unknown tool: ${call.name}", "Unsupported tool '${call.name}'", false, false)
+                else -> ToolOutcome("blocked/unknown tool: ${call.name}", "Tool '${call.name}' is disabled for device safety.", false, false)
             }
         } catch (t: Throwable) {
             ToolOutcome(

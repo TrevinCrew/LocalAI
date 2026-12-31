@@ -271,6 +271,7 @@ class LocalApiServerService : Service() {
                                         }
                                     }
                                 }.trim()
+                                null, JSONObject.NULL -> ""
                                 else -> ""
                             }
                             if (text.isNotBlank()) {

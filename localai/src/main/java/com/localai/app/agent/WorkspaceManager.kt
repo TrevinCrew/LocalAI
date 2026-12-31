@@ -2,7 +2,6 @@ package com.localai.app.agent
 
 import android.content.Context
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 data class WorkspaceFileInfo(
     val relativePath: String,
@@ -10,7 +9,18 @@ data class WorkspaceFileInfo(
     val lastModified: Long
 )
 
+/**
+ * Strictly sandboxed on-device workspace file manager.
+ * Enforces canonical path confinement plus strict file-size and project-size quotas.
+ * Zero shell execution — only bounded file operations inside app-private workspaces.
+ */
 class WorkspaceManager(private val workspacesRoot: File) {
+
+    companion object {
+        const val MAX_SINGLE_FILE_BYTES: Int = 2 * 1024 * 1024      // 2 MB
+        const val MAX_FILES_PER_WORKSPACE: Int = 100
+        const val MAX_WORKSPACE_TOTAL_BYTES: Long = 25L * 1024 * 1024 // 25 MB
+    }
 
     constructor(context: Context) : this(
         (context.getExternalFilesDir("workspaces") ?: File(context.filesDir, "workspaces")).also {
@@ -27,6 +37,7 @@ class WorkspaceManager(private val workspacesRoot: File) {
             .replace(Regex("[^a-zA-Z0-9._-]"), "-")
             .replace(Regex("-+"), "-")
             .trim('-')
+            .take(48)
         return cleaned.ifBlank { "my-vibe-app" }
     }
 
@@ -60,6 +71,7 @@ class WorkspaceManager(private val workspacesRoot: File) {
         val root = ensureWorkspace(workspaceName).canonicalFile
         val cleanRel = relativePath.trim().removePrefix("/").replace("\\", "/")
         require(cleanRel.isNotBlank()) { "Path must not be blank" }
+        require(!cleanRel.contains("..")) { "Parent directory traversal is not allowed: $relativePath" }
         val target = File(root, cleanRel).canonicalFile
         val rootPrefix = root.path.trimEnd(File.separatorChar) + File.separatorChar
         require(target.path == root.path || target.path.startsWith(rootPrefix)) {
@@ -109,9 +121,22 @@ class WorkspaceManager(private val workspacesRoot: File) {
     }
 
     fun writeFile(workspaceName: String, relativePath: String, content: String): String {
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        require(bytes.size <= MAX_SINGLE_FILE_BYTES) {
+            "File exceeds 2 MB safety limit (${bytes.size} bytes)"
+        }
         val f = resolveSafeFile(workspaceName, relativePath)
+        val existingFiles = listFiles(workspaceName)
+        if (!f.exists() && existingFiles.size >= MAX_FILES_PER_WORKSPACE) {
+            throw IllegalStateException("Workspace safety cap reached (max $MAX_FILES_PER_WORKSPACE files)")
+        }
+        val currentTotal = existingFiles.sumOf { it.sizeBytes } - (if (f.exists()) f.length() else 0L)
+        require(currentTotal + bytes.size <= MAX_WORKSPACE_TOTAL_BYTES) {
+            "Workspace safety cap reached (max 25 MB total)"
+        }
+
         f.parentFile?.mkdirs()
-        f.writeText(content)
+        f.writeBytes(bytes)
         val lineCount = content.lines().size
         return "Wrote $relativePath ($lineCount lines, ${content.length} chars)"
     }
@@ -126,7 +151,7 @@ class WorkspaceManager(private val workspacesRoot: File) {
             throw IllegalArgumentException("Target snippet not found in $relativePath")
         }
         val updated = current.replaceFirst(find, replace)
-        f.writeText(updated)
+        writeFile(workspaceName, relativePath, updated)
         return "Patched $relativePath (${updated.lines().size} lines)"
     }
 
@@ -168,21 +193,5 @@ class WorkspaceManager(private val workspacesRoot: File) {
         return root.walkTopDown()
             .maxDepth(4)
             .firstOrNull { it.isFile && it.name.endsWith(".html", ignoreCase = true) }
-    }
-
-    fun runLocalShell(workspaceName: String, command: String): String {
-        val root = ensureWorkspace(workspaceName)
-        val pb = ProcessBuilder("/system/bin/sh", "-c", command)
-            .directory(root)
-            .redirectErrorStream(true)
-        val proc = pb.start()
-        val finished = proc.waitFor(10, TimeUnit.SECONDS)
-        if (!finished) {
-            proc.destroyForcibly()
-            return "[Timed out after 10s]"
-        }
-        val out = proc.inputStream.bufferedReader().readText().take(6000)
-        val code = proc.exitValue()
-        return if (out.isBlank()) "[exit $code, no output]" else "[exit $code]\n$out"
     }
 }

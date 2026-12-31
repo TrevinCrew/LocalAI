@@ -2,6 +2,7 @@ package com.localai.app.engine
 
 import android.content.Context
 import android.net.Uri
+import com.localai.app.safety.SystemSafetyGuard
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -11,9 +12,9 @@ import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 
 enum class ModelTier(val badge: String, val ramNote: String) {
-    TIER_8B("8B / 9B • FAST", "Uses ~5.5–6.5 GB RAM • Fastest vibe coding & voice (~12–20 tok/s)"),
+    TIER_8B("8B / 9B • FAST & COOLEST", "Uses ~5.5–6.5 GB RAM • Fastest, coolest vibe coding & voice (~12–20 tok/s)"),
     TIER_12B("12B • BALANCED", "Uses ~8–9 GB RAM • Rich reasoning, coding & natural voice"),
-    TIER_14B("14B • MAX 16GB", "Uses ~9.5–11 GB RAM • Max dense parameter ceiling for Pixel 16 GB RAM")
+    TIER_14B("14B • MAX 16GB RAM", "Uses ~9.5–11 GB RAM • Max dense ceiling for 16 GB RAM (close background apps)")
 }
 
 data class LocalModelSpec(
@@ -40,12 +41,8 @@ data class DownloadProgress(
 
 object LocalModelManager {
 
-    /**
-     * All URLs are verified direct HuggingFace GGUF downloads for fully abliterated / uncensored
-     * 8B, 12B, and 14B models sized specifically for a 16 GB RAM Pixel 11 Pro XL.
-     */
     val CATALOG = listOf(
-        // === 8B / 9B TIER (Fast Daily Driver) ===
+        // === 8B / 9B TIER (Fastest & Coolest Daily Driver) ===
         LocalModelSpec(
             id = "qwen3-8b-abliterated-q4km",
             tier = ModelTier.TIER_8B,
@@ -84,7 +81,7 @@ object LocalModelManager {
             expectedBytes = 7_381_382_720L,
             approxSizeLabel = "6.87 GiB",
             recommendedCtxSize = 6144,
-            recommendedKvCache = "q8_0",
+            recommendedKvCache = "q4_0",
             supportsThinkingToggle = true
         ),
         LocalModelSpec(
@@ -97,7 +94,7 @@ object LocalModelManager {
             expectedBytes = 7_300_778_656L,
             approxSizeLabel = "6.80 GiB",
             recommendedCtxSize = 6144,
-            recommendedKvCache = "q8_0",
+            recommendedKvCache = "q4_0",
             supportsThinkingToggle = false
         ),
 
@@ -106,7 +103,7 @@ object LocalModelManager {
             id = "qwen3-14b-abliterated-iq4xs",
             tier = ModelTier.TIER_14B,
             title = "Qwen3 14B Abliterated (IQ4_XS • 16GB Safe)",
-            subtitle = "mlabonne/bartowski • Recommended 14B for Pixel 16 GB RAM (leaves OS headroom)",
+            subtitle = "mlabonne/bartowski • Safest 14B for Pixel 16 GB RAM (leaves OS headroom)",
             fileName = "mlabonne_Qwen3-14B-abliterated-IQ4_XS.gguf",
             downloadUrl = "https://huggingface.co/bartowski/mlabonne_Qwen3-14B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-14B-abliterated-IQ4_XS.gguf",
             expectedBytes = 8_110_730_336L,
@@ -180,10 +177,6 @@ object LocalModelManager {
             ?: emptyList()
     }
 
-    fun findCatalogSpecByFileName(fileName: String): LocalModelSpec? {
-        return CATALOG.firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
-    }
-
     fun isDownloaded(context: Context, spec: LocalModelSpec): Boolean {
         val f = File(modelsDir(context), spec.fileName)
         return f.exists() && f.length() > 50_000_000L
@@ -201,8 +194,8 @@ object LocalModelManager {
     }
 
     /**
-     * Downloads a GGUF file with HTTP Range resume support so large 5–9 GB downloads
-     * can be paused or retried without losing progress.
+     * Downloads a GGUF file with HTTP Range resume support and strict 4 GiB OS storage
+     * headroom checks before and during the download.
      */
     fun download(
         context: Context,
@@ -210,18 +203,31 @@ object LocalModelManager {
         isCancelled: () -> Boolean,
         onProgress: (DownloadProgress) -> Unit
     ): File {
-        val target = File(modelsDir(context), spec.fileName)
+        if (!spec.downloadUrl.startsWith("https://", ignoreCase = true)) {
+            throw IOException("Safety guard: only HTTPS model download URLs are permitted.")
+        }
+
+        val dir = modelsDir(context)
+        val target = File(dir, spec.fileName)
         if (target.exists() && target.length() > 50_000_000L) {
             onProgress(DownloadProgress(target.length(), target.length(), 100, 0.0, 0L))
             return target
         }
 
-        val part = File(modelsDir(context), "${spec.fileName}.part")
+        val part = File(dir, "${spec.fileName}.part")
         var existingBytes = if (part.exists()) part.length() else 0L
+
+        // Pre-flight storage safety check (must leave >= 4 GiB free on phone!)
+        val estRemaining = (spec.expectedBytes - existingBytes).coerceAtLeast(0L)
+        val preHealth = SystemSafetyGuard.readHealth(context, dir)
+        val preStorage = SystemSafetyGuard.checkCanStoreBytes(preHealth, estRemaining)
+        if (!preStorage.allowed) {
+            throw IOException(preStorage.reason)
+        }
 
         val reqBuilder = Request.Builder()
             .url(spec.downloadUrl)
-            .header("User-Agent", "LocalAI-Android/2.0")
+            .header("User-Agent", "LocalAI-Android/2.1")
             .get()
         if (existingBytes > 0L) {
             reqBuilder.header("Range", "bytes=$existingBytes-")
@@ -231,7 +237,6 @@ object LocalModelManager {
             val isPartial = resp.code == 206
             if (!resp.isSuccessful && !isPartial) {
                 if (resp.code == 416 && existingBytes > 0L) {
-                    // Range invalid (probably already complete or changed); restart cleanly
                     part.delete()
                     existingBytes = 0L
                     return download(context, spec, isCancelled, onProgress)
@@ -240,7 +245,6 @@ object LocalModelManager {
             }
 
             if (!isPartial && existingBytes > 0L) {
-                // Server ignored Range header; start from byte 0
                 part.delete()
                 existingBytes = 0L
             }
@@ -254,10 +258,22 @@ object LocalModelManager {
                 else -> 0L
             }
 
+            // Re-verify exact remaining storage headroom once Content-Length is known
+            if (totalBytes > existingBytes) {
+                val exactCheck = SystemSafetyGuard.checkCanStoreBytes(
+                    SystemSafetyGuard.readHealth(context, dir),
+                    totalBytes - existingBytes
+                )
+                if (!exactCheck.allowed) {
+                    throw IOException(exactCheck.reason)
+                }
+            }
+
             val startedAt = System.currentTimeMillis()
             val startBytes = existingBytes
             var downloaded = existingBytes
             var lastReport = 0L
+            var lastStorageCheckAt = downloaded
 
             body.byteStream().use { input ->
                 RandomAccessFile(part, "rw").use { raf ->
@@ -265,13 +281,23 @@ object LocalModelManager {
                     val buf = ByteArray(128 * 1024)
                     while (true) {
                         if (isCancelled()) {
-                            // Keep .part file so user can resume later!
                             throw IOException("Download paused (partial file saved for resume)")
                         }
                         val read = input.read(buf)
                         if (read == -1) break
                         raf.write(buf, 0, read)
                         downloaded += read
+
+                        // Periodic storage headroom check every 100 MiB written
+                        if (downloaded - lastStorageCheckAt >= 100L * 1024L * 1024L) {
+                            lastStorageCheckAt = downloaded
+                            val liveHealth = SystemSafetyGuard.readHealth(context, dir)
+                            val rem = (totalBytes - downloaded).coerceAtLeast(0L)
+                            val liveStorage = SystemSafetyGuard.checkCanStoreBytes(liveHealth, rem)
+                            if (!liveStorage.allowed) {
+                                throw IOException(liveStorage.reason)
+                            }
+                        }
 
                         val now = System.currentTimeMillis()
                         if (now - lastReport >= 300L) {
@@ -305,7 +331,11 @@ object LocalModelManager {
 
     fun buildCustomSpec(url: String): LocalModelSpec {
         val cleanUrl = url.trim()
+        require(cleanUrl.startsWith("https://", ignoreCase = true)) {
+            "Only HTTPS URLs are allowed for safety."
+        }
         val rawName = cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "custom-model.gguf" }
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val fileName = if (rawName.endsWith(".gguf", ignoreCase = true)) rawName else "$rawName.gguf"
         val lower = fileName.lowercase()
         val tier = when {
@@ -322,15 +352,24 @@ object LocalModelManager {
             downloadUrl = cleanUrl,
             expectedBytes = 0L,
             approxSizeLabel = "Custom",
-            recommendedCtxSize = if (tier == ModelTier.TIER_14B) 4096 else 8192,
-            recommendedKvCache = if (tier == ModelTier.TIER_14B) "q4_0" else "q8_0"
+            recommendedCtxSize = if (tier == ModelTier.TIER_14B) 4096 else 6144,
+            recommendedKvCache = "q4_0"
         )
     }
 
     fun importFromUri(context: Context, uri: Uri, suggestedName: String): File {
+        val dir = modelsDir(context)
+        val storageCheck = SystemSafetyGuard.checkCanStoreBytes(
+            SystemSafetyGuard.readHealth(context, dir),
+            512L * 1024L * 1024L
+        )
+        if (!storageCheck.allowed) {
+            throw IOException(storageCheck.reason)
+        }
         val safeName = suggestedName.ifBlank { "custom_model.gguf" }
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
             .let { if (it.endsWith(".gguf", ignoreCase = true)) it else "$it.gguf" }
-        val target = File(modelsDir(context), safeName)
+        val target = File(dir, safeName)
         context.contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(target).use { output ->
                 input.copyTo(output, bufferSize = 128 * 1024)

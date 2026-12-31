@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- INTERNET is used only for direct HuggingFace GGUF downloads and 127.0.0.1 loopback IPC -->
+    <!-- INTERNET is used only for direct HTTPS HuggingFace GGUF downloads and 127.0.0.1 loopback IPC -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -18,8 +18,8 @@
     </queries>
 
     <application
-        android:allowBackup="true"
-        android:extractNativeLibs="true"
+        android:name=".LocalAiApplication"
+        android:allowBackup="false"
         android:icon="@drawable/ic_localai_launcher"
         android:label="@string/app_name"
         android:largeHeap="true"
