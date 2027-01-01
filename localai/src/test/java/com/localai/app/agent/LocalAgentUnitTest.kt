@@ -36,7 +36,77 @@ class LocalAgentUnitTest {
     }
 
     @Test
-    fun workspaceCrudPathTraversalAndSizeQuotaProtection() {
+    fun parsesWebPhoneAndExportToolsFromTagsAndFences() {
+        val text = """
+            Checking the web and phone files.
+            <tool_call>
+            {"name": "web_search", "arguments": {"query": "pixel 11 pro xl specs"}}
+            </tool_call>
+            <tool_call>
+            {"name": "web_fetch", "arguments": {"url": "https://example.com"}}
+            </tool_call>
+            <tool_call>
+            {"name": "list_phone_files", "arguments": {"path": "Download"}}
+            </tool_call>
+            <tool_call>
+            {"name": "write_phone_file", "arguments": {"path": "Download/LocalAI/out.txt", "content": "hello"}}
+            </tool_call>
+            <tool_call>
+            {"name": "export_file", "arguments": {"path": "report.txt", "filename": "report.txt"}}
+            </tool_call>
+            <tool_call>
+            {"name": "write_base64_file", "arguments": {"path": "icon.png", "base64": "AQID"}}
+            </tool_call>
+        """.trimIndent()
+
+        val calls = ToolProtocol.parseToolCalls(text)
+        assertEquals(6, calls.size)
+        assertEquals(
+            listOf("web_search", "web_fetch", "list_phone_files", "write_phone_file", "export_file", "write_base64_file"),
+            calls.map { it.name }
+        )
+
+        val fenced = """
+            ```json
+            {"name": "web_search", "arguments": {"query": "kotlin android"}}
+            ```
+        """.trimIndent()
+        val fencedCalls = ToolProtocol.parseToolCalls(fenced)
+        assertEquals(1, fencedCalls.size)
+        assertEquals("web_search", fencedCalls[0].name)
+    }
+
+    @Test
+    fun webToolsHtmlToReadableTextStripsScriptsStylesAndDecodesEntities() {
+        val html = """
+            <html>
+              <head>
+                <title>Test &amp; Demo</title>
+                <style>.hidden { display: none; }</style>
+              </head>
+              <body>
+                <script>console.log("secret");</script>
+                <h1>Hello &lt;World&gt;</h1>
+                <p>Price is &#36;10 &nbsp; &quot;cool&quot; &amp; it&#39;s ready.</p>
+                <!-- comment -->
+                <div>Second line</div>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val readable = WebTools.htmlToReadableText(html)
+        assertTrue(readable.contains("Title: Test & Demo"))
+        assertTrue(readable.contains("Hello <World>"))
+        assertTrue(readable.contains("Price is \$10"))
+        assertTrue(readable.contains("\"cool\" & it's ready."))
+        assertTrue(readable.contains("Second line"))
+        assertFalse(readable.contains("console.log"))
+        assertFalse(readable.contains(".hidden"))
+        assertFalse(readable.contains("comment"))
+    }
+
+    @Test
+    fun workspaceCrudBinaryWritePathTraversalAndQuotaProtection() {
         val tmpDir = Files.createTempDirectory("localai_ws_test").toFile()
         try {
             val wm = WorkspaceManager(tmpDir)
@@ -48,6 +118,10 @@ class LocalAgentUnitTest {
             wm.patchFile("demo", "index.html", "Vibe", "LocalAI")
             assertTrue(wm.readFile("demo", "index.html").contains("LocalAI"))
             assertNotNull(wm.findPreviewHtml("demo"))
+
+            wm.writeBinaryFile("demo", "assets/data.bin", byteArrayOf(1, 2, 3, 4))
+            assertNotNull(wm.resolveExistingFile("demo", "assets/data.bin"))
+            assertEquals(4L, wm.resolveExistingFile("demo", "assets/data.bin")?.length())
 
             var traversalBlocked = false
             try {
@@ -74,7 +148,6 @@ class LocalAgentUnitTest {
         val gib = 1024L * 1024L * 1024L
         val mib = 1024L * 1024L
 
-        // Normal Android 16 GB Pixel with 2.2 GB availMem (rest in OS cache), Warm+ (SEVERE), 10% battery
         val realisticPixel = DeviceHealthSnapshot(
             totalRamBytes = 16L * gib,
             availRamBytes = (2.2 * gib).toLong(),
@@ -85,61 +158,73 @@ class LocalAgentUnitTest {
             isCharging = false,
             freeStorageBytes = 12L * gib
         )
-        // Must NOT false-positive on normal Android cached RAM / warm download / 10% battery
-        assertTrue(SystemSafetyGuard.checkCanLoadModel(realisticPixel, 9_000_000_000L, 4096).allowed)
+        assertTrue(SystemSafetyGuard.checkCanLoadModel(realisticPixel, 2_700_000_000L, 4096).allowed)
         assertNull(SystemSafetyGuard.checkRuntimeTripReason(realisticPixel))
-        // 12 GB free storage easily fits a 9 GB model + 1.5 GB buffer (10.5 GB)
         assertTrue(SystemSafetyGuard.checkCanStoreBytes(realisticPixel, 9L * gib).allowed)
 
-        // Still blocks genuine danger:
-        // 1. Extreme 16K context on 14B
-        assertFalse(SystemSafetyGuard.checkCanLoadModel(realisticPixel, 9_000_000_000L, 16384).allowed)
+        // Still allows 350 MiB avail without lowMemory (since floor is 256 MiB)
+        assertNull(SystemSafetyGuard.checkRuntimeTripReason(realisticPixel.copy(availRamBytes = 350L * mib)))
 
-        // 2. 14B on an 8 GB phone
+        // Blocks genuine danger:
+        assertFalse(SystemSafetyGuard.checkCanLoadModel(realisticPixel, 7_300_000_000L, 16384).allowed)
+
         val smallPhone = realisticPixel.copy(totalRamBytes = 8L * gib)
-        assertFalse(SystemSafetyGuard.checkCanLoadModel(smallPhone, 8_100_000_000L, 4096).allowed)
+        assertFalse(SystemSafetyGuard.checkCanLoadModel(smallPhone, 7_300_000_000L, 4096).allowed)
 
-        // 3. CRITICAL thermal (level 4+)
         val criticalHot = realisticPixel.copy(
             thermalStatus = PowerManager.THERMAL_STATUS_CRITICAL,
             thermalLabel = "CRITICAL"
         )
-        assertFalse(SystemSafetyGuard.checkCanLoadModel(criticalHot, 5_000_000_000L, 4096).allowed)
+        assertFalse(SystemSafetyGuard.checkCanLoadModel(criticalHot, 2_700_000_000L, 4096).allowed)
         assertNotNull(SystemSafetyGuard.checkRuntimeTripReason(criticalHot))
 
-        // 4. Genuine memory starvation (< 512 MiB avail) or Android lowMemory=true
-        val starvedRam = realisticPixel.copy(availRamBytes = 400L * mib)
+        val starvedRam = realisticPixel.copy(availRamBytes = 200L * mib)
         assertNotNull(SystemSafetyGuard.checkRuntimeTripReason(starvedRam))
-        assertFalse(SystemSafetyGuard.checkCanLoadModel(realisticPixel.copy(isLowMemory = true), 5_000_000_000L, 4096).allowed)
+        assertFalse(
+            SystemSafetyGuard.checkCanLoadModel(
+                realisticPixel.copy(isLowMemory = true, availRamBytes = 300L * mib),
+                2_700_000_000L,
+                4096
+            ).allowed
+        )
 
-        // 5. Critically low unplugged battery (<= 5% load / <= 4% runtime), allowed when charging
         val deadBat = realisticPixel.copy(batteryPercent = 4, isCharging = false)
-        assertFalse(SystemSafetyGuard.checkCanLoadModel(deadBat, 5_000_000_000L, 4096).allowed)
+        assertFalse(SystemSafetyGuard.checkCanLoadModel(deadBat, 2_700_000_000L, 4096).allowed)
         assertNotNull(SystemSafetyGuard.checkRuntimeTripReason(deadBat))
-        assertTrue(SystemSafetyGuard.checkCanLoadModel(deadBat.copy(isCharging = true), 5_000_000_000L, 4096).allowed)
+        assertTrue(SystemSafetyGuard.checkCanLoadModel(deadBat.copy(isCharging = true), 2_700_000_000L, 4096).allowed)
 
-        // 6. Disk below 1.5 GiB safety buffer
         val tightDisk = realisticPixel.copy(freeStorageBytes = 6L * gib)
         assertFalse(SystemSafetyGuard.checkCanStoreBytes(tightDisk, 5L * gib).allowed)
         assertTrue(SystemSafetyGuard.checkCanStoreBytes(tightDisk, 4L * gib).allowed)
     }
 
     @Test
-    fun catalogCovers8B12B14BAllAbliteratedAndDirectHttpsUrls() {
+    fun catalogCoversLightMidLargeAbliteratedModelsAndVisionProjector() {
         val tiers = LocalModelManager.CATALOG.map { it.tier }.toSet()
-        assertTrue(ModelTier.TIER_8B in tiers)
-        assertTrue(ModelTier.TIER_12B in tiers)
-        assertTrue(ModelTier.TIER_14B in tiers)
+        assertTrue(ModelTier.TIER_LIGHT in tiers)
+        assertTrue(ModelTier.TIER_MID in tiers)
+        assertTrue(ModelTier.TIER_LARGE in tiers)
         for (spec in LocalModelManager.CATALOG) {
             assertTrue("Model ${spec.id} must be abliterated", spec.fileName.contains("abliterated", ignoreCase = true))
             assertTrue("Model ${spec.id} must be GGUF", spec.fileName.endsWith(".gguf"))
             assertTrue("Model ${spec.id} must use HTTPS", spec.downloadUrl.startsWith("https://huggingface.co/"))
         }
+
+        val visionModel = LocalModelManager.CATALOG.firstOrNull { it.supportsVision }
+        assertNotNull("Expected at least one vision-capable abliterated model", visionModel)
+        assertNotNull(visionModel?.mmprojFileName)
+        assertTrue(visionModel?.mmprojDownloadUrl?.startsWith("https://huggingface.co/") == true)
     }
 
     @Test
-    fun stripsThinkingTagsCleanly() {
+    fun stripsThinkingTagsIncludingChannelThought() {
         val raw = "<think>planning step 1\nstep 2</think>\nFinal answer here."
         assertEquals("Final answer here.", LocalInferenceEngine.stripThinkBlocks(raw))
+
+        val gemma = "<|channel>thought\nlet me think<channel|>Visible answer."
+        assertEquals("Visible answer.", LocalInferenceEngine.stripThinkBlocks(gemma))
+
+        val unclosed = "Hello <think>still thinking..."
+        assertEquals("Hello", LocalInferenceEngine.stripOpenOrClosedThinkBlocks(unclosed))
     }
 }

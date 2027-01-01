@@ -15,10 +15,14 @@ import com.localai.app.agent.TimelineRole
 
 class TimelineAdapter(
     private val onCopy: (String) -> Unit,
-    private val onPreviewApp: () -> Unit
+    private val onPreviewApp: () -> Unit,
+    private val onOpenFile: (TimelineEntry) -> Unit,
+    private val onSaveToDownloads: (TimelineEntry) -> Unit,
+    private val onShare: (TimelineEntry) -> Unit
 ) : RecyclerView.Adapter<TimelineAdapter.Holder>() {
 
     private val items = mutableListOf<TimelineEntry>()
+    private val expandedReasoningIds = mutableSetOf<Long>()
 
     fun submitAppend(entry: TimelineEntry) {
         items.add(entry)
@@ -39,6 +43,7 @@ class TimelineAdapter(
     fun clearAll() {
         val count = items.size
         items.clear()
+        expandedReasoningIds.clear()
         if (count > 0) notifyItemRangeRemoved(0, count)
     }
 
@@ -84,18 +89,38 @@ class TimelineAdapter(
         }
 
         if (item.reasoning.isNotBlank()) {
+            val isExpanded = item.id in expandedReasoningIds
             holder.tvReasoning.visibility = View.VISIBLE
-            holder.tvReasoning.text = "Thought: ${item.reasoning.take(500)}"
+            holder.tvReasoning.maxLines = if (isExpanded) Int.MAX_VALUE else 4
+            val hint = if (isExpanded) "Thought (tap to collapse):\n" else "Thought (tap to expand): "
+            holder.tvReasoning.text = hint + item.reasoning
+            holder.tvReasoning.setOnClickListener {
+                if (!expandedReasoningIds.add(item.id)) {
+                    expandedReasoningIds.remove(item.id)
+                }
+                val pos = holder.bindingAdapterPosition
+                if (pos != RecyclerView.NO_POSITION) notifyItemChanged(pos)
+            }
         } else {
             holder.tvReasoning.visibility = View.GONE
+            holder.tvReasoning.setOnClickListener(null)
         }
 
-        val showActions = item.role == TimelineRole.ASSISTANT || item.hasPreviewAction
+        val hasFile = !item.outputFilePath.isNullOrBlank()
+        val isAssistant = item.role == TimelineRole.ASSISTANT
+        val showActions = isAssistant || hasFile || item.hasPreviewAction
+
         holder.rowActions.visibility = if (showActions) View.VISIBLE else View.GONE
         holder.btnPreview.visibility = if (item.hasPreviewAction) View.VISIBLE else View.GONE
+        holder.btnOpenFile.visibility = if (hasFile) View.VISIBLE else View.GONE
+        holder.btnSaveDownload.visibility = if (isAssistant || hasFile) View.VISIBLE else View.GONE
+        holder.btnShare.visibility = if (isAssistant || hasFile) View.VISIBLE else View.GONE
 
         holder.btnCopy.setOnClickListener { onCopy(item.body) }
         holder.btnPreview.setOnClickListener { onPreviewApp() }
+        holder.btnOpenFile.setOnClickListener { onOpenFile(item) }
+        holder.btnSaveDownload.setOnClickListener { onSaveToDownloads(item) }
+        holder.btnShare.setOnClickListener { onShare(item) }
     }
 
     class Holder(v: View) : RecyclerView.ViewHolder(v) {
@@ -104,8 +129,11 @@ class TimelineAdapter(
         val tvMeta: TextView = v.findViewById(R.id.tvEntryMeta)
         val tvReasoning: TextView = v.findViewById(R.id.tvReasoning)
         val tvBody: TextView = v.findViewById(R.id.tvEntryBody)
-        val rowActions: LinearLayout = v.findViewById(R.id.rowActions)
+        val rowActions: View = v.findViewById(R.id.rowActions)
         val btnPreview: Button = v.findViewById(R.id.btnPreviewEntry)
+        val btnOpenFile: Button = v.findViewById(R.id.btnOpenFileEntry)
+        val btnSaveDownload: Button = v.findViewById(R.id.btnSaveDownloadEntry)
+        val btnShare: Button = v.findViewById(R.id.btnShareEntry)
         val btnCopy: Button = v.findViewById(R.id.btnCopyEntry)
     }
 }

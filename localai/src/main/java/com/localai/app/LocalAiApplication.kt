@@ -3,6 +3,7 @@ package com.localai.app
 import android.app.Application
 import android.content.ComponentCallbacks2
 import com.localai.app.engine.LocalInferenceEngine
+import com.localai.app.safety.SystemSafetyGuard
 
 /**
  * Application-level fail-safe hooks:
@@ -36,11 +37,14 @@ class LocalAiApplication : Application() {
         @Suppress("DEPRECATION")
         if (level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
             if (LocalInferenceEngine.isModelLoaded()) {
-                LocalInferenceEngine.emergencyKillSync(
-                    context = this,
-                    reason = "Android reached critical system memory pressure — unloaded model to protect device.",
-                    recordBanner = true
-                )
+                val health = SystemSafetyGuard.readHealth(this)
+                if (health.availRamBytes in 1L until (384L * 1024L * 1024L)) {
+                    LocalInferenceEngine.emergencyKillSync(
+                        context = this,
+                        reason = "Android reached critical system memory pressure (< 384 MB avail) — unloaded model to protect device.",
+                        recordBanner = true
+                    )
+                }
             }
         }
     }
@@ -48,11 +52,14 @@ class LocalAiApplication : Application() {
     override fun onLowMemory() {
         super.onLowMemory()
         if (LocalInferenceEngine.isModelLoaded()) {
-            LocalInferenceEngine.emergencyKillSync(
-                context = this,
-                reason = "Android onLowMemory() triggered — unloaded model immediately to protect device.",
-                recordBanner = true
-            )
+            val health = SystemSafetyGuard.readHealth(this)
+            if (health.isLowMemory || health.availRamBytes in 1L until (384L * 1024L * 1024L)) {
+                LocalInferenceEngine.emergencyKillSync(
+                    context = this,
+                    reason = "Android onLowMemory() triggered (< 384 MB avail) — unloaded model immediately to protect device.",
+                    recordBanner = true
+                )
+            }
         }
     }
 }

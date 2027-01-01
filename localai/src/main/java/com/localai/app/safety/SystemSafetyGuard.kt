@@ -46,11 +46,11 @@ data class SafetyVerdict(
  */
 object SystemSafetyGuard {
 
-    // Emergency runtime RAM floor: only trips when OS is genuinely starved (< 512 MiB)
-    const val RUNTIME_KILL_MIN_AVAIL_RAM_BYTES: Long = 512L * 1024L * 1024L // 512 MiB
+    // Emergency runtime RAM floor: only trips when OS is genuinely starved (< 256 MiB)
+    const val RUNTIME_KILL_MIN_AVAIL_RAM_BYTES: Long = 256L * 1024L * 1024L // 256 MiB
 
     // Pre-flight minimum available RAM before starting llama-server
-    const val PREFLIGHT_MIN_AVAIL_RAM_GB: Double = 0.75
+    const val PREFLIGHT_MIN_AVAIL_RAM_GB: Double = 0.50
 
     // Storage safety buffer kept free beyond any downloaded model file (1.5 GiB)
     const val MIN_STORAGE_HEADROOM_BYTES: Long = 1_536L * 1024L * 1024L // 1.5 GiB
@@ -60,10 +60,10 @@ object SystemSafetyGuard {
     const val MIN_UNPLUGGED_BATTERY_RUNTIME_KILL: Int = 4
 
     // Grace period after llama-server launch while Linux reclaims cached background apps
-    const val STARTUP_GRACE_PERIOD_MS: Long = 20_000L
+    const val STARTUP_GRACE_PERIOD_MS: Long = 30_000L
 
-    // Consecutive 2-second watchdog samples required before triggering an auto-kill
-    const val WATCHDOG_CONSECUTIVE_TRIPS_REQUIRED: Int = 3
+    // Consecutive 2-second watchdog samples required before triggering an auto-kill (10s debounce)
+    const val WATCHDOG_CONSECUTIVE_TRIPS_REQUIRED: Int = 5
 
     // Idle timeout after which llama-server is auto-unloaded to save RAM & battery
     const val IDLE_AUTO_UNLOAD_MS: Long = 15L * 60L * 1000L // 15 minutes
@@ -111,9 +111,12 @@ object SystemSafetyGuard {
             stat.availableBytes
         }.getOrDefault(0L)
 
+        val procMemAvailBytes = readProcMemAvailableBytes()
+        val effectiveAvailBytes = maxOf(mi.availMem, procMemAvailBytes)
+
         return DeviceHealthSnapshot(
             totalRamBytes = mi.totalMem,
-            availRamBytes = mi.availMem,
+            availRamBytes = effectiveAvailBytes,
             isLowMemory = mi.lowMemory,
             thermalStatus = thermal,
             thermalLabel = thermalLabel,
@@ -121,6 +124,23 @@ object SystemSafetyGuard {
             isCharging = charging,
             freeStorageBytes = freeBytes
         )
+    }
+
+    private fun readProcMemAvailableBytes(): Long {
+        return runCatching {
+            val file = File("/proc/meminfo")
+            if (!file.exists()) return@runCatching 0L
+            file.useLines { lines ->
+                for (line in lines) {
+                    if (line.startsWith("MemAvailable:")) {
+                        val parts = line.split(Regex("\\s+"))
+                        val kb = parts.getOrNull(1)?.toLongOrNull() ?: return@useLines 0L
+                        return@useLines kb * 1024L
+                    }
+                }
+                0L
+            }
+        }.getOrDefault(0L)
     }
 
     /**
@@ -132,7 +152,7 @@ object SystemSafetyGuard {
         modelFileBytes: Long,
         contextSize: Int
     ): SafetyVerdict {
-        if (health.isLowMemory) {
+        if (health.isLowMemory && health.availRamBytes in 1L until (512L * 1024L * 1024L)) {
             return SafetyVerdict(false, "Fail-safe blocked load: Android reports critical LOW MEMORY. Close heavy apps first.")
         }
 
@@ -149,18 +169,27 @@ object SystemSafetyGuard {
 
         val modelGb = modelFileBytes / (1024.0 * 1024.0 * 1024.0)
 
-        // Hard total-RAM ceiling: 14B (~7.5-9 GiB) requires a 12-16 GB class phone
+        // Hard total-RAM ceiling for heavier models
         if (modelGb >= 7.2 && health.totalRamGb < 11.0) {
             return SafetyVerdict(
                 false,
                 String.format(
-                    "Fail-safe blocked load: %.1f GiB 14B model requires 12–16 GB total RAM (device has %.1f GB). Use an 8B model instead.",
+                    "Fail-safe blocked load: %.1f GiB 14B model requires 12–16 GB total RAM (device has %.1f GB). Use a 3B/4B or 7B/8B model instead.",
+                    modelGb, health.totalRamGb
+                )
+            )
+        }
+        if (modelGb >= 6.5 && health.totalRamGb < 10.5) {
+            return SafetyVerdict(
+                false,
+                String.format(
+                    "Fail-safe blocked load: %.1f GiB 12B model requires 11+ GB total RAM (device has %.1f GB). Use a 3B/4B or 7B/8B model instead.",
                     modelGb, health.totalRamGb
                 )
             )
         }
 
-        // Only block if system is nearly exhausted right now (< 0.75 GB avail)
+        // Only block if system is nearly exhausted right now (< 0.50 GB avail)
         if (health.availRamBytes > 0L && health.availRamGb < PREFLIGHT_MIN_AVAIL_RAM_GB) {
             return SafetyVerdict(
                 false,
@@ -171,11 +200,11 @@ object SystemSafetyGuard {
             )
         }
 
-        // Prevent accidental 16K context OOM on a 14B model
-        if (modelGb >= 7.2 && contextSize > 8192) {
+        // Prevent accidental 16K context OOM on large models
+        if (modelGb >= 6.5 && contextSize > 8192) {
             return SafetyVerdict(
                 false,
-                "Fail-safe blocked load: Context $contextSize is too large for a 14B model. Set Context to 4096 or 6144 in the Engine tab."
+                "Fail-safe blocked load: Context $contextSize is too large for a 12B/14B model. Set Context to 4096 or 3072 in the Engine tab."
             )
         }
 
@@ -187,14 +216,14 @@ object SystemSafetyGuard {
      * Caller debounces this over WATCHDOG_CONSECUTIVE_TRIPS_REQUIRED consecutive checks.
      */
     fun checkRuntimeTripReason(health: DeviceHealthSnapshot): String? {
-        if (health.isLowMemory) {
-            return "Android entered Low Memory state — unloaded model to protect your phone."
-        }
         if (health.availRamBytes in 1L until RUNTIME_KILL_MIN_AVAIL_RAM_BYTES) {
             return String.format(
-                "Available RAM stayed under 512 MB (%.2f GB) — unloaded model automatically.",
+                "Available RAM stayed under 256 MB (%.2f GB) — unloaded model automatically.",
                 health.availRamGb
             )
+        }
+        if (health.isLowMemory && health.availRamBytes in 1L until (512L * 1024L * 1024L)) {
+            return "Android entered Low Memory state (< 512 MB avail) — unloaded model to protect your phone."
         }
         if (health.thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL) {
             return "Phone temperature reached ${health.thermalLabel} — unloaded model to prevent overheating."

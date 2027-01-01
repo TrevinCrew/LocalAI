@@ -5,13 +5,16 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -31,10 +34,16 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.view.GravityCompat
+import androidx.drawerlayout.widget.DrawerLayout
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.localai.app.R
 import com.localai.app.agent.AgentListener
+import com.localai.app.agent.AttachmentManager
+import com.localai.app.agent.PendingAttachment
+import com.localai.app.agent.PhoneFileTools
 import com.localai.app.agent.TimelineEntry
 import com.localai.app.agent.TimelineRole
 import com.localai.app.agent.VibeAgentOrchestrator
@@ -58,6 +67,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.URLEncoder
 
 class MainActivity : AppCompatActivity() {
 
@@ -68,6 +78,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var orchestrator: VibeAgentOrchestrator
     private lateinit var voiceController: LocalVoiceController
     private lateinit var timelineAdapter: TimelineAdapter
+
+    // Drawer & Permissions
+    private lateinit var drawerLayout: DrawerLayout
+    private lateinit var btnOpenPermissions: Button
+    private lateinit var cbPermInternet: CheckBox
+    private lateinit var cbPermPhoneFiles: CheckBox
+    private lateinit var cbPermAttachments: CheckBox
+    private lateinit var tvPhoneFilesPermStatus: TextView
+    private lateinit var btnGrantPhoneFiles: Button
+    private lateinit var btnDrawerOpenBrowser: Button
 
     // Header & Bottom Nav
     private lateinit var tvHeaderModelPill: TextView
@@ -88,13 +108,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnModeVoice: Button
     private lateinit var btnModeChat: Button
     private lateinit var tvAgentStatus: TextView
+    private lateinit var tvAccessBadges: TextView
     private lateinit var btnQuickPreview: Button
     private lateinit var rvTimeline: RecyclerView
+    private lateinit var hsvAttachments: View
+    private lateinit var llAttachments: LinearLayout
+    private lateinit var btnAttachPlus: Button
     private lateinit var btnMicTalk: Button
     private lateinit var etAgentPrompt: EditText
     private lateinit var btnSendPrompt: Button
 
-    // Tab 2: Workspace
+    // Tab 2: Workspace & Built-in Browser
     private lateinit var btnSwitchProject: Button
     private lateinit var btnNewProject: Button
     private lateinit var btnTogglePreview: Button
@@ -102,8 +126,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var paneWebPreview: View
     private lateinit var llWorkspaceFiles: LinearLayout
     private lateinit var tvActiveFilePath: TextView
+    private lateinit var btnExportWorkspaceFile: Button
+    private lateinit var btnShareWorkspaceFile: Button
     private lateinit var btnSaveFile: Button
     private lateinit var etCodeEditor: EditText
+    private lateinit var btnBrowserBack: Button
+    private lateinit var etBrowserUrl: EditText
+    private lateinit var btnBrowserGo: Button
+    private lateinit var btnBrowserExternal: Button
     private lateinit var wvPreviewHost: FrameLayout
     private var wvLivePreview: WebView? = null
     private lateinit var tvPreviewConsole: TextView
@@ -145,11 +175,13 @@ class MainActivity : AppCompatActivity() {
     private var activeEditorFile: String = ""
     private var activeAgentJob: Job? = null
     private var downloadJob: Job? = null
+    private val pendingAttachments = mutableListOf<PendingAttachment>()
 
     @Volatile
     private var downloadCancelled: Boolean = false
     private var activeDownloadId: String? = null
     private var lastStreamUiUpdate: Long = 0L
+    private var suppressDrawerCheckEvents: Boolean = false
 
     private val pickGgufLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -171,6 +203,56 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, "Import failed: ${t.message}", Toast.LENGTH_LONG).show()
                 }
             }
+        }
+    }
+
+    private val pickAttachmentsLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isEmpty()) return@registerForActivityResult
+        val cfg = store.load()
+        Toast.makeText(this, "Attaching ${uris.size} item(s)...", Toast.LENGTH_SHORT).show()
+        uiScope.launch(Dispatchers.IO) {
+            val added = mutableListOf<PendingAttachment>()
+            val errors = mutableListOf<String>()
+            for (uri in uris) {
+                runCatching {
+                    AttachmentManager.stageAttachment(
+                        context = this@MainActivity,
+                        workspaceManager = workspaceManager,
+                        workspaceName = cfg.activeWorkspace,
+                        uri = uri
+                    )
+                }.onSuccess { added.add(it) }
+                    .onFailure { errors.add(it.message ?: "Failed to attach") }
+            }
+            withContext(Dispatchers.Main) {
+                pendingAttachments.addAll(added)
+                renderAttachmentChips()
+                if (activeTabIndex == 1) refreshWorkspaceTab()
+                if (errors.isNotEmpty()) {
+                    Toast.makeText(this@MainActivity, errors.first(), Toast.LENGTH_LONG).show()
+                } else if (added.isNotEmpty()) {
+                    val imgCount = added.count { it.isImage }
+                    val msg = if (imgCount > 0 && !LocalInferenceEngine.isVisionLoaded()) {
+                        "Attached ${added.size} item(s). Note: load Qwen3.5 4B + Vision in Models to inspect pictures visually!"
+                    } else {
+                        "Attached ${added.size} item(s)!"
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        refreshPermissionsDrawer()
+        if (granted) {
+            Toast.makeText(this, "Phone file access granted!", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Permission denied — outputs can still save to Downloads/LocalAI.", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -225,7 +307,6 @@ class MainActivity : AppCompatActivity() {
             wvLivePreview?.destroy()
             wvLivePreview = null
         }
-        // Always unload llama-server cleanly on exit unless Local API Server is intentionally running
         if (!LocalApiServerService.isRunning && LocalInferenceEngine.isModelLoaded()) {
             LocalInferenceEngine.emergencyKillSync(
                 this,
@@ -238,6 +319,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindViews() {
+        drawerLayout = findViewById(R.id.drawerLayout)
+        btnOpenPermissions = findViewById(R.id.btnOpenPermissions)
+        cbPermInternet = findViewById(R.id.cbPermInternet)
+        cbPermPhoneFiles = findViewById(R.id.cbPermPhoneFiles)
+        cbPermAttachments = findViewById(R.id.cbPermAttachments)
+        tvPhoneFilesPermStatus = findViewById(R.id.tvPhoneFilesPermStatus)
+        btnGrantPhoneFiles = findViewById(R.id.btnGrantPhoneFiles)
+        btnDrawerOpenBrowser = findViewById(R.id.btnDrawerOpenBrowser)
+
         tvHeaderModelPill = findViewById(R.id.tvHeaderModelPill)
         tvSafetyShield = findViewById(R.id.tvSafetyShield)
         btnHeaderKill = findViewById(R.id.btnHeaderKill)
@@ -255,8 +345,12 @@ class MainActivity : AppCompatActivity() {
         btnModeVoice = findViewById(R.id.btnModeVoice)
         btnModeChat = findViewById(R.id.btnModeChat)
         tvAgentStatus = findViewById(R.id.tvAgentStatus)
+        tvAccessBadges = findViewById(R.id.tvAccessBadges)
         btnQuickPreview = findViewById(R.id.btnQuickPreview)
         rvTimeline = findViewById(R.id.rvTimeline)
+        hsvAttachments = findViewById(R.id.hsvAttachments)
+        llAttachments = findViewById(R.id.llAttachments)
+        btnAttachPlus = findViewById(R.id.btnAttachPlus)
         btnMicTalk = findViewById(R.id.btnMicTalk)
         etAgentPrompt = findViewById(R.id.etAgentPrompt)
         btnSendPrompt = findViewById(R.id.btnSendPrompt)
@@ -268,8 +362,14 @@ class MainActivity : AppCompatActivity() {
         paneWebPreview = findViewById(R.id.paneWebPreview)
         llWorkspaceFiles = findViewById(R.id.llWorkspaceFiles)
         tvActiveFilePath = findViewById(R.id.tvActiveFilePath)
+        btnExportWorkspaceFile = findViewById(R.id.btnExportWorkspaceFile)
+        btnShareWorkspaceFile = findViewById(R.id.btnShareWorkspaceFile)
         btnSaveFile = findViewById(R.id.btnSaveFile)
         etCodeEditor = findViewById(R.id.etCodeEditor)
+        btnBrowserBack = findViewById(R.id.btnBrowserBack)
+        etBrowserUrl = findViewById(R.id.etBrowserUrl)
+        btnBrowserGo = findViewById(R.id.btnBrowserGo)
+        btnBrowserExternal = findViewById(R.id.btnBrowserExternal)
         wvPreviewHost = findViewById(R.id.wvPreviewHost)
         tvPreviewConsole = findViewById(R.id.tvPreviewConsole)
 
@@ -305,7 +405,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun wireFailSafeHooks() {
-        // Crash-loop circuit breaker: detect if a previous session died while a model was active
         val unclean = SystemSafetyGuard.consumeUncleanShutdownFlag(this)
         val lastFailSafe = SystemSafetyGuard.consumeLastFailSafeEvent(this)
         if (unclean) {
@@ -315,7 +414,8 @@ class MainActivity : AppCompatActivity() {
                     role = TimelineRole.SYSTEM,
                     title = "🛡 Safe Mode Recovery Active",
                     body = "LocalAI detected an unexpected exit during a previous model session. " +
-                        "Engine settings were automatically reset to ultra-safe defaults (ctx 4096, KV q4_0, 4 threads) and nothing was auto-loaded.",
+                        "Settings were reset to low-RAM defaults (ctx 4096, KV q4_0, 4 threads). " +
+                        "Tip: Try a 3B/4B abliterated model in the Models tab for fast, crash-free replies!",
                     meta = "Crash-Loop Fail-Safe"
                 )
             )
@@ -360,6 +460,16 @@ class MainActivity : AppCompatActivity() {
             },
             onPreviewApp = {
                 openLivePreview()
+            },
+            onOpenFile = { entry ->
+                val path = entry.outputFilePath ?: return@TimelineAdapter
+                openFileInWorkspace(File(path))
+            },
+            onSaveToDownloads = { entry ->
+                saveEntryToDownloads(entry)
+            },
+            onShare = { entry ->
+                shareEntry(entry)
             }
         )
         rvTimeline.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = false }
@@ -369,21 +479,18 @@ class MainActivity : AppCompatActivity() {
         timelineAdapter.submitAppend(
             TimelineEntry(
                 role = TimelineRole.SYSTEM,
-                title = "LocalAI 2.1 • Hardened On-Device Vibe Agent",
-                body = "100% local llama.cpp ARM64 engine with active RAM, thermal, battery, storage & crash-loop fail-safes (zero cloud, zero Antigravity, zero shell execution).\n\n" +
-                    "• Open Models tab to download 8B, 12B, or 14B abliterated GGUFs (start with 8B Qwen3 to verify speed, then try 12B / 14B).\n" +
-                    "• Tap red 'Free RAM' in the top bar anytime to instantly kill the local model and reclaim 100% of memory.",
-                meta = "🛡 Fail-Safe Protected"
+                title = "LocalAI v2.2 • Low-RAM + Internet + Files + Vision",
+                body = "• Low-RAM abliterated 3B/4B models added in Models tab (start with Qwen3.5 4B + Vision or Qwen3 4B Instruct!).\n" +
+                    "• Fixed blank '(Done)' replies — outputs text, code, files, and reasoning reliably.\n" +
+                    "• Tap ☑ Access (top-right) to control Internet/Browser, Phone Files, and Attachments.\n" +
+                    "• Tap '+' next to the mic to attach pictures, code, or documents directly to chat.",
+                meta = "100% On-Device Engine"
             )
         )
     }
 
-    /**
-     * Lazy-initialized, network-sealed WebView so Chromium is NEVER started at app launch
-     * and vibe-coded previews cannot make external network requests or escape their folder.
-     */
     @SuppressLint("SetJavaScriptEnabled")
-    private fun getOrCreateSealedPreviewWebView(): WebView {
+    private fun getOrCreatePreviewWebView(): WebView {
         wvLivePreview?.let { return it }
         val wv = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -400,19 +507,27 @@ class MainActivity : AppCompatActivity() {
                 @Suppress("DEPRECATION")
                 allowUniversalAccessFromFileURLs = false
                 mediaPlaybackRequiresUserGesture = false
-                cacheMode = WebSettings.LOAD_NO_CACHE
+                cacheMode = WebSettings.LOAD_DEFAULT
             }
             webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (!url.isNullOrBlank() && !url.startsWith("about:")) {
+                        runOnUiThread { etBrowserUrl.setText(url) }
+                    }
+                }
+
                 override fun shouldInterceptRequest(
                     view: WebView?,
                     request: WebResourceRequest?
                 ): WebResourceResponse? {
                     val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                    if (scheme != "file" && scheme != "data" && scheme != "blob" && scheme != "about") {
+                    val isLocal = scheme == "file" || scheme == "data" || scheme == "blob" || scheme == "about"
+                    if (!isLocal && !store.load().allowInternet) {
                         return WebResourceResponse(
                             "text/plain",
                             "utf-8",
-                            ByteArrayInputStream("Blocked external request (offline sandbox)".toByteArray())
+                            ByteArrayInputStream("Blocked: enable 'Allow Internet & Browser' in the Access drawer.".toByteArray())
                         )
                     }
                     return super.shouldInterceptRequest(view, request)
@@ -504,6 +619,7 @@ class MainActivity : AppCompatActivity() {
         cbAutoSpeak.isChecked = cfg.autoSpeakReplies
         cbHandsFreeLoop.isChecked = cfg.handsFreeLoop
 
+        refreshPermissionsDrawer()
         switchTab(0)
         refreshAllUi()
     }
@@ -514,7 +630,58 @@ class MainActivity : AppCompatActivity() {
         navModels.setOnClickListener { switchTab(2) }
         navEngine.setOnClickListener { switchTab(3) }
 
-        // 1-Tap Emergency Kill Switch: stops generation, voice, API server, and kills llama-server immediately
+        btnOpenPermissions.setOnClickListener {
+            refreshPermissionsDrawer()
+            drawerLayout.openDrawer(GravityCompat.END)
+        }
+        tvAccessBadges.setOnClickListener {
+            refreshPermissionsDrawer()
+            drawerLayout.openDrawer(GravityCompat.END)
+        }
+
+        cbPermInternet.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressDrawerCheckEvents) return@setOnCheckedChangeListener
+            store.save(store.load().copy(allowInternet = isChecked))
+            refreshAccessBadges()
+        }
+
+        cbPermPhoneFiles.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressDrawerCheckEvents) return@setOnCheckedChangeListener
+            store.save(store.load().copy(allowPhoneFiles = isChecked))
+            refreshAccessBadges()
+            if (isChecked && !PhoneFileTools.hasAllFilesAccess(this)) {
+                promptForAllFilesAccess()
+            }
+        }
+
+        cbPermAttachments.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressDrawerCheckEvents) return@setOnCheckedChangeListener
+            store.save(store.load().copy(allowAttachments = isChecked))
+            refreshAccessBadges()
+        }
+
+        btnGrantPhoneFiles.setOnClickListener {
+            promptForAllFilesAccess()
+        }
+
+        btnDrawerOpenBrowser.setOnClickListener {
+            drawerLayout.closeDrawer(GravityCompat.END)
+            if (!store.load().allowInternet) {
+                Toast.makeText(this, "Turn on 'Allow Internet & Browser' first.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            openBrowserUrl("https://duckduckgo.com")
+        }
+
+        btnAttachPlus.setOnClickListener {
+            if (!store.load().allowAttachments) {
+                Toast.makeText(this, "Enable 'Allow What I Give It' in ☑ Access first.", Toast.LENGTH_LONG).show()
+                drawerLayout.openDrawer(GravityCompat.END)
+                return@setOnClickListener
+            }
+            showAttachChooser()
+        }
+
         btnHeaderKill.setOnClickListener {
             voiceController.stopListening()
             voiceController.stopSpeaking()
@@ -540,6 +707,8 @@ class MainActivity : AppCompatActivity() {
             voiceController.stopSpeaking()
             orchestrator.stop()
             orchestrator.clearHistory()
+            pendingAttachments.clear()
+            renderAttachmentChips()
             timelineAdapter.clearAll()
             timelineAdapter.submitAppend(
                 TimelineEntry(
@@ -585,8 +754,8 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             val text = etAgentPrompt.text?.toString()?.trim().orEmpty()
-            if (text.isBlank()) return@setOnClickListener
-            sendPrompt(text)
+            if (text.isBlank() && pendingAttachments.isEmpty()) return@setOnClickListener
+            sendPrompt(text.ifBlank { "Please inspect the attached file(s) and summarize or help me with them." })
         }
 
         btnSwitchProject.setOnClickListener { showProjectPicker() }
@@ -607,6 +776,58 @@ class MainActivity : AppCompatActivity() {
                 refreshWorkspaceTab()
             }.onFailure {
                 Toast.makeText(this, "Save failed: ${it.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+        btnExportWorkspaceFile.setOnClickListener {
+            val cfg = store.load()
+            if (activeEditorFile.isBlank()) {
+                Toast.makeText(this, "No file selected", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val f = workspaceManager.resolveExistingFile(cfg.activeWorkspace, activeEditorFile)
+            if (f == null) {
+                Toast.makeText(this, "Save file first.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            runCatching {
+                val saved = PhoneFileTools.exportToDownloads(this, f.name, f.readBytes())
+                Toast.makeText(this, "Saved to $saved", Toast.LENGTH_LONG).show()
+            }.onFailure {
+                Toast.makeText(this, "Export failed: ${it.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+        btnShareWorkspaceFile.setOnClickListener {
+            val cfg = store.load()
+            if (activeEditorFile.isBlank()) return@setOnClickListener
+            val f = workspaceManager.resolveExistingFile(cfg.activeWorkspace, activeEditorFile) ?: return@setOnClickListener
+            shareFile(f)
+        }
+
+        btnBrowserBack.setOnClickListener {
+            val wv = wvLivePreview
+            if (wv != null && wv.canGoBack()) {
+                wv.goBack()
+            }
+        }
+        btnBrowserGo.setOnClickListener {
+            navigateBrowserFromBar()
+        }
+        etBrowserUrl.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                navigateBrowserFromBar()
+                true
+            } else {
+                false
+            }
+        }
+        btnBrowserExternal.setOnClickListener {
+            val url = etBrowserUrl.text?.toString()?.trim().orEmpty()
+            if (url.startsWith("http://") || url.startsWith("https://")) {
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                }.onFailure {
+                    Toast.makeText(this, "Could not open external browser.", Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
@@ -637,8 +858,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnPickCtx.setOnClickListener {
-            val choices = arrayOf("2048 (Ultra-Light)", "4096 (14B Safe)", "6144 (12B Rec)", "8192 (8B Rec)")
-            val values = intArrayOf(2048, 4096, 6144, 8192)
+            val choices = arrayOf("2048 (Ultra-Light RAM)", "3072 (Low RAM)", "4096 (Recommended)", "6144 (High RAM)", "8192 (Max)")
+            val values = intArrayOf(2048, 3072, 4096, 6144, 8192)
             AlertDialog.Builder(this)
                 .setTitle("Context Window Size")
                 .setItems(choices) { _, idx ->
@@ -649,7 +870,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnPickKv.setOnClickListener {
-            val choices = arrayOf("q4_0 (Lowest RAM — Safest)", "q8_0 (Balanced — 8B/12B)", "f16 (Unquantized KV)")
+            val choices = arrayOf("q4_0 (Lowest RAM — Recommended)", "q8_0 (Balanced)", "f16 (Unquantized KV)")
             val values = arrayOf("q4_0", "q8_0", "f16")
             AlertDialog.Builder(this)
                 .setTitle("KV Cache Quantization")
@@ -664,7 +885,7 @@ class MainActivity : AppCompatActivity() {
             val choices = arrayOf("2 Threads (Coolest)", "4 Threads (Recommended Safe)", "6 Threads (Max Performance)")
             val values = intArrayOf(2, 4, 6)
             AlertDialog.Builder(this)
-                .setTitle("CPU Inference Threads (Capped at 6 for Thermals)")
+                .setTitle("CPU Inference Threads")
                 .setItems(choices) { _, idx ->
                     store.save(store.load().copy(threads = values[idx]))
                     refreshEngineTab()
@@ -739,7 +960,7 @@ class MainActivity : AppCompatActivity() {
                 btnToggleServer.postDelayed({ refreshEngineTab() }, 300L)
             } else {
                 if (cfg.modelPath.isBlank() || !File(cfg.modelPath).exists()) {
-                    Toast.makeText(this, "Download an 8B, 12B, or 14B model in the Models tab first!", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Download a 3B/4B or 7B/8B model in the Models tab first!", Toast.LENGTH_LONG).show()
                     switchTab(2)
                     return@setOnClickListener
                 }
@@ -747,6 +968,200 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "LocalAI API Server started on 127.0.0.1:${cfg.serverPort}", Toast.LENGTH_SHORT).show()
                 btnToggleServer.postDelayed({ refreshEngineTab() }, 350L)
             }
+        }
+    }
+
+    private fun showAttachChooser() {
+        val options = arrayOf("🖼 Pick Picture / Photo", "📄 Pick File(s) (Code, Text, Docs, etc.)")
+        AlertDialog.Builder(this)
+            .setTitle("Attach to LocalAI")
+            .setItems(options) { _, idx ->
+                if (idx == 0) {
+                    pickAttachmentsLauncher.launch(arrayOf("image/*"))
+                } else {
+                    pickAttachmentsLauncher.launch(arrayOf("*/*"))
+                }
+            }
+            .show()
+    }
+
+    private fun renderAttachmentChips() {
+        llAttachments.removeAllViews()
+        if (pendingAttachments.isEmpty()) {
+            hsvAttachments.visibility = View.GONE
+            return
+        }
+        hsvAttachments.visibility = View.VISIBLE
+        val dp = resources.displayMetrics.density
+        for (att in pendingAttachments.toList()) {
+            val icon = if (att.isImage) "🖼" else "📄"
+            val chip = Button(this).apply {
+                text = "$icon ${att.displayName.take(20)}  ✕"
+                isAllCaps = false
+                textSize = 11f
+                backgroundTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(this@MainActivity, R.color.surface_elevated)
+                )
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_purple))
+                setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+                setOnClickListener {
+                    pendingAttachments.removeAll { it.id == att.id }
+                    renderAttachmentChips()
+                }
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                (32 * dp).toInt()
+            ).apply { marginEnd = (6 * dp).toInt() }
+            llAttachments.addView(chip, lp)
+        }
+    }
+
+    private fun promptForAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            AlertDialog.Builder(this)
+                .setTitle("Grant Phone Files Access")
+                .setMessage("To let the AI browse and read folders like Download, Documents, and DCIM, allow 'All files access' for LocalAI in Android Settings.")
+                .setPositiveButton("Open Settings") { _, _ ->
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                    runCatching { startActivity(intent) }.onFailure {
+                        startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                    }
+                }
+                .setNegativeButton("Not Now", null)
+                .show()
+        } else {
+            storagePermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
+    private fun refreshPermissionsDrawer() {
+        val cfg = store.load()
+        suppressDrawerCheckEvents = true
+        cbPermInternet.isChecked = cfg.allowInternet
+        cbPermPhoneFiles.isChecked = cfg.allowPhoneFiles
+        cbPermAttachments.isChecked = cfg.allowAttachments
+        suppressDrawerCheckEvents = false
+
+        val hasAccess = PhoneFileTools.hasAllFilesAccess(this)
+        tvPhoneFilesPermStatus.text = if (hasAccess) {
+            "Android permission: ✓ Granted"
+        } else {
+            "Android permission: Not granted (tap below)"
+        }
+        tvPhoneFilesPermStatus.setTextColor(
+            ContextCompat.getColor(this, if (hasAccess) R.color.status_ok else R.color.status_warn)
+        )
+        btnGrantPhoneFiles.visibility = if (hasAccess) View.GONE else View.VISIBLE
+        refreshAccessBadges()
+    }
+
+    private fun refreshAccessBadges() {
+        val cfg = store.load()
+        val net = if (cfg.allowInternet) "🌐 Net ON" else "🌐 Net OFF"
+        val files = if (cfg.allowPhoneFiles) "📁 Files ON" else "📁 Files OFF"
+        val att = if (cfg.allowAttachments) "📎 Inputs ON" else "📎 Inputs OFF"
+        tvAccessBadges.text = "$net • $files • $att  (tap)"
+    }
+
+    private fun navigateBrowserFromBar() {
+        if (!store.load().allowInternet) {
+            Toast.makeText(this, "Enable 'Allow Internet & Browser' in ☑ Access first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val raw = etBrowserUrl.text?.toString()?.trim().orEmpty()
+        if (raw.isBlank()) return
+        val url = when {
+            raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true) -> raw
+            raw.contains('.') && !raw.contains(' ') -> "https://$raw"
+            else -> "https://duckduckgo.com/?q=${URLEncoder.encode(raw, "UTF-8")}"
+        }
+        openBrowserUrl(url)
+    }
+
+    private fun openBrowserUrl(url: String) {
+        switchTab(1)
+        isPreviewVisible = true
+        paneCodeEditor.visibility = View.GONE
+        paneWebPreview.visibility = View.VISIBLE
+        btnTogglePreview.text = "✎ Code"
+        etBrowserUrl.setText(url)
+        tvPreviewConsole.text = "Loading: $url"
+        getOrCreatePreviewWebView().loadUrl(url)
+    }
+
+    private fun openFileInWorkspace(file: File) {
+        val cfg = store.load()
+        val wsRoot = workspaceManager.ensureWorkspace(cfg.activeWorkspace).canonicalFile
+        if (file.exists() && file.canonicalFile.path.startsWith(wsRoot.path)) {
+            activeEditorFile = file.canonicalFile.relativeTo(wsRoot).path.replace("\\", "/")
+            switchTab(1)
+            isPreviewVisible = false
+            updateWorkspacePaneMode()
+            refreshWorkspaceTab()
+        } else if (file.exists()) {
+            shareFile(file)
+        } else {
+            Toast.makeText(this, "File not found: ${file.name}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun saveEntryToDownloads(entry: TimelineEntry) {
+        runCatching {
+            val filePath = entry.outputFilePath
+            if (!filePath.isNullOrBlank()) {
+                val f = File(filePath)
+                if (f.exists()) {
+                    val name = entry.outputFileName ?: f.name
+                    val saved = PhoneFileTools.exportToDownloads(this, name, f.readBytes())
+                    Toast.makeText(this, "Saved to $saved", Toast.LENGTH_LONG).show()
+                    return
+                }
+            }
+            val fileName = "localai-reply-${System.currentTimeMillis()}.txt"
+            val saved = PhoneFileTools.exportToDownloads(
+                this,
+                fileName,
+                entry.body.toByteArray(Charsets.UTF_8),
+                "text/plain"
+            )
+            Toast.makeText(this, "Saved reply to $saved", Toast.LENGTH_LONG).show()
+        }.onFailure {
+            Toast.makeText(this, "Save failed: ${it.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun shareEntry(entry: TimelineEntry) {
+        val filePath = entry.outputFilePath
+        if (!filePath.isNullOrBlank()) {
+            val f = File(filePath)
+            if (f.exists()) {
+                shareFile(f)
+                return
+            }
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, entry.body)
+        }
+        startActivity(Intent.createChooser(intent, "Share LocalAI output"))
+    }
+
+    private fun shareFile(file: File) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val mime = PhoneFileTools.guessMimeType(file.name)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Share ${file.name}"))
+        }.onFailure {
+            Toast.makeText(this, "Could not share file: ${it.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -815,11 +1230,22 @@ class MainActivity : AppCompatActivity() {
         voiceController.stopSpeaking()
         etAgentPrompt.setText("")
 
+        val stagedToSend = pendingAttachments.toList()
+        pendingAttachments.clear()
+        renderAttachmentChips()
+
+        val displayUserBody = if (stagedToSend.isEmpty()) {
+            promptText
+        } else {
+            val names = stagedToSend.joinToString(", ") { (if (it.isImage) "🖼 " else "📄 ") + it.displayName }
+            "$promptText\n\n[Attached: $names]"
+        }
+
         timelineAdapter.submitAppend(
             TimelineEntry(
                 role = TimelineRole.USER,
                 title = "You (${cfg.agentMode.label})",
-                body = promptText,
+                body = displayUserBody,
                 meta = cfg.activeWorkspace
             )
         )
@@ -829,12 +1255,13 @@ class MainActivity : AppCompatActivity() {
         btnSendPrompt.backgroundTintList = ColorStateList.valueOf(
             ContextCompat.getColor(this, R.color.status_danger)
         )
-        tvAgentStatus.text = "Running safely on-device llama.cpp..."
+        tvAgentStatus.text = "Running on-device llama.cpp..."
 
         activeAgentJob = uiScope.launch {
             orchestrator.runUserTurn(
                 config = cfg,
                 userText = promptText,
+                attachments = stagedToSend,
                 listener = object : AgentListener {
                     override fun onStatus(status: String) {
                         runOnUiThread { tvAgentStatus.text = status }
@@ -846,7 +1273,7 @@ class MainActivity : AppCompatActivity() {
                                 TimelineEntry(
                                     id = entryId,
                                     role = TimelineRole.ASSISTANT,
-                                    title = "LocalAI (${File(cfg.modelPath).name.take(28)})",
+                                    title = "LocalAI (${File(cfg.modelPath).name.take(26)})",
                                     body = "…",
                                     meta = "Generating locally..."
                                 )
@@ -906,7 +1333,7 @@ class MainActivity : AppCompatActivity() {
                     override fun onToolExecuted(entry: TimelineEntry) {
                         runOnUiThread {
                             timelineAdapter.submitAppend(
-                                entry.copy(title = "⚡ ${entry.title}")
+                                entry.copy(title = if (entry.role == TimelineRole.TOOL) "⚡ ${entry.title}" else entry.title)
                             )
                             rvTimeline.scrollToPosition(timelineAdapter.lastIndex())
                             tvAgentStatus.text = "Executed: ${entry.title}"
@@ -922,6 +1349,10 @@ class MainActivity : AppCompatActivity() {
 
                     override fun onSpeakSentence(sentence: String) {
                         voiceController.speakQueued(sentence)
+                    }
+
+                    override fun onOpenBrowserUrl(url: String) {
+                        runOnUiThread { openBrowserUrl(url) }
                     }
                 }
             )
@@ -948,8 +1379,9 @@ class MainActivity : AppCompatActivity() {
         switchTab(1)
         isPreviewVisible = true
         updateWorkspacePaneMode()
-        tvPreviewConsole.text = "Loaded offline sandbox preview: ${html.name}"
-        getOrCreateSealedPreviewWebView().loadUrl("file://${html.absolutePath}")
+        tvPreviewConsole.text = "Loaded preview: ${html.name}"
+        etBrowserUrl.setText("file://${html.absolutePath}")
+        getOrCreatePreviewWebView().loadUrl("file://${html.absolutePath}")
     }
 
     private fun updateWorkspacePaneMode() {
@@ -957,15 +1389,16 @@ class MainActivity : AppCompatActivity() {
         paneWebPreview.visibility = if (isPreviewVisible) View.VISIBLE else View.GONE
         btnTogglePreview.text = if (isPreviewVisible) "✎ Code" else "▶ Preview"
         if (isPreviewVisible) {
-            val wv = getOrCreateSealedPreviewWebView()
+            val wv = getOrCreatePreviewWebView()
             val html = workspaceManager.findPreviewHtml(store.load().activeWorkspace)
             if (html != null) {
+                etBrowserUrl.setText("file://${html.absolutePath}")
                 wv.loadUrl("file://${html.absolutePath}")
             } else {
                 wv.loadDataWithBaseURL(
                     null,
                     "<html><body style='background:#090D16;color:#94A3B8;font-family:sans-serif;padding:24px;'>" +
-                        "<h3>No index.html yet</h3><p>Ask Vibe Agent in the Agent tab to build an HTML/JS app in this workspace!</p></body></html>",
+                        "<h3>No index.html yet</h3><p>Ask Vibe Agent to build an HTML/JS app, or enter a website URL above to browse!</p></body></html>",
                     "text/html",
                     "utf-8",
                     null
@@ -982,7 +1415,7 @@ class MainActivity : AppCompatActivity() {
 
         if (files.isEmpty()) {
             activeEditorFile = ""
-            tvActiveFilePath.text = "Workspace empty — ask Vibe Agent to code something!"
+            tvActiveFilePath.text = "Workspace empty — ask Vibe Agent to create files!"
             etCodeEditor.setText("")
             return
         }
@@ -1041,7 +1474,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showNewProjectDialog() {
         val input = EditText(this).apply {
-            hint = "e.g. synth-pad, retro-shooter, notes-app"
+            hint = "e.g. synth-pad, research-notes, web-app"
         }
         AlertDialog.Builder(this)
             .setTitle("Create New Vibe Workspace")
@@ -1063,14 +1496,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshModelsTab() {
         val health = SystemSafetyGuard.readHealth(this, LocalModelManager.modelsDir(this))
-        val maxTierAdvice = when {
-            health.totalRamGb >= 14.0 -> "16 GB class — fits 8B, 12B, and 14B (with active RAM/thermal fail-safe)"
-            health.totalRamGb >= 10.5 -> "12 GB class — best with 8B or 12B"
-            else -> "Best with 8B (Q4_K_M)"
-        }
+        val advice = "Recommended: 3B/4B Low-RAM tier for fast, crash-free replies"
         tvRamTelemetry.text = String.format(
-            "RAM: %.1f / %.1f GB free • Storage: %.1f GB free • Temp: %s\nFit: %s",
-            health.availRamGb, health.totalRamGb, health.freeStorageGb, health.thermalLabel, maxTierAdvice
+            "RAM: %.1f / %.1f GB free • Storage: %.1f GB free • Temp: %s\n%s",
+            health.availRamGb, health.totalRamGb, health.freeStorageGb, health.thermalLabel, advice
         )
         tvActiveModelSummary.text = "Engine: ${LocalInferenceEngine.currentStatus()}"
 
@@ -1080,7 +1509,7 @@ class MainActivity : AppCompatActivity() {
         val dp = resources.displayMetrics.density
         val grouped = LocalModelManager.CATALOG.groupBy { it.tier }
 
-        for (tier in listOf(ModelTier.TIER_8B, ModelTier.TIER_12B, ModelTier.TIER_14B)) {
+        for (tier in listOf(ModelTier.TIER_LIGHT, ModelTier.TIER_MID, ModelTier.TIER_LARGE)) {
             val header = TextView(this).apply {
                 text = "${tier.badge}\n${tier.ramNote}"
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_primary))
@@ -1118,6 +1547,7 @@ class MainActivity : AppCompatActivity() {
         val partial = LocalModelManager.partialBytes(this, spec)
         val isSelected = cfg.modelPath == file.absolutePath
         val isLoaded = isSelected && LocalInferenceEngine.isModelLoaded()
+        val visionBadge = if (spec.supportsVision) " • 👁 Vision" else ""
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1130,7 +1560,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val titleTv = TextView(this).apply {
-            text = if (isLoaded) "● ${spec.title}" else spec.title
+            text = (if (isLoaded) "● " else "") + spec.title + visionBadge
             setTextColor(
                 ContextCompat.getColor(
                     this@MainActivity,
@@ -1436,12 +1866,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshHeaderAndStatus() {
         val cfg = store.load()
+        val visionSuffix = if (LocalInferenceEngine.isVisionLoaded()) " • Vision" else ""
         val activeName = if (LocalInferenceEngine.isModelLoaded()) {
-            "● ${LocalInferenceEngine.currentModelName()} (ctx ${cfg.contextSize} / ${cfg.kvCacheType})"
+            "● ${LocalInferenceEngine.currentModelName()} (ctx ${cfg.contextSize}/${cfg.kvCacheType}$visionSuffix)"
         } else if (cfg.modelPath.isNotBlank() && File(cfg.modelPath).exists()) {
             "○ Ready (unloaded): ${File(cfg.modelPath).name}"
         } else {
-            "No model yet — open Models tab (8B / 12B / 14B)"
+            "No model yet — open Models tab (3B / 4B / 7B / 8B)"
         }
         tvHeaderModelPill.text = activeName
 
@@ -1459,6 +1890,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         refreshModeButtons(cfg.agentMode)
+        refreshPermissionsDrawer()
         updateAgentStatusIdle()
         updatePreviewButtonVisibility()
     }
@@ -1466,7 +1898,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateAgentStatusIdle() {
         val cfg = store.load()
         val filesCount = workspaceManager.listFiles(cfg.activeWorkspace).size
-        tvAgentStatus.text = "Workspace: ${cfg.activeWorkspace} ($filesCount files) • ${cfg.agentMode.label} • 🛡 Protected"
+        tvAgentStatus.text = "Workspace: ${cfg.activeWorkspace} ($filesCount files) • ${cfg.agentMode.label}"
     }
 
     private fun updatePreviewButtonVisibility() {
@@ -1482,10 +1914,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun queryDisplayName(uri: Uri): String? {
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) return cursor.getString(idx)
-        }
-        return null
+        return runCatching {
+            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+            }
+        }.getOrNull()
     }
 }

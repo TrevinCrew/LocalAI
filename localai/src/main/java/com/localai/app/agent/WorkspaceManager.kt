@@ -17,7 +17,8 @@ data class WorkspaceFileInfo(
 class WorkspaceManager(private val workspacesRoot: File) {
 
     companion object {
-        const val MAX_SINGLE_FILE_BYTES: Int = 2 * 1024 * 1024      // 2 MB
+        const val MAX_SINGLE_FILE_BYTES: Int = 2 * 1024 * 1024      // 2 MB text
+        const val MAX_BINARY_FILE_BYTES: Int = 5 * 1024 * 1024      // 5 MB binary
         const val MAX_FILES_PER_WORKSPACE: Int = 100
         const val MAX_WORKSPACE_TOTAL_BYTES: Long = 25L * 1024 * 1024 // 25 MB
     }
@@ -139,6 +140,31 @@ class WorkspaceManager(private val workspacesRoot: File) {
         f.writeBytes(bytes)
         val lineCount = content.lines().size
         return "Wrote $relativePath ($lineCount lines, ${content.length} chars)"
+    }
+
+    fun writeBinaryFile(workspaceName: String, relativePath: String, bytes: ByteArray): String {
+        require(bytes.size <= MAX_BINARY_FILE_BYTES) {
+            "Binary file exceeds 5 MB safety limit (${bytes.size} bytes)"
+        }
+        val f = resolveSafeFile(workspaceName, relativePath)
+        val existingFiles = listFiles(workspaceName)
+        if (!f.exists() && existingFiles.size >= MAX_FILES_PER_WORKSPACE) {
+            throw IllegalStateException("Workspace safety cap reached (max $MAX_FILES_PER_WORKSPACE files)")
+        }
+        val currentTotal = existingFiles.sumOf { it.sizeBytes } - (if (f.exists()) f.length() else 0L)
+        require(currentTotal + bytes.size <= MAX_WORKSPACE_TOTAL_BYTES) {
+            "Workspace safety cap reached (max 25 MB total)"
+        }
+        f.parentFile?.mkdirs()
+        f.writeBytes(bytes)
+        return "Wrote binary file $relativePath (${bytes.size} bytes)"
+    }
+
+    fun resolveExistingFile(workspaceName: String, relativePath: String): File? {
+        return runCatching {
+            val f = resolveSafeFile(workspaceName, relativePath)
+            if (f.exists() && f.isFile) f else null
+        }.getOrNull()
     }
 
     fun patchFile(workspaceName: String, relativePath: String, find: String, replace: String): String {
